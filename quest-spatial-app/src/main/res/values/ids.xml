@@ -2,4 +2,5 @@
 <resources>
     <item name="main_stream_panel" type="id" />
     <item name="jimmy_voice_panel" type="id" />
+    <item name="stereo_video_panel" type="id" />
 </resources>

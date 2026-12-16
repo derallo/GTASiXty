@@ -1,6 +1,7 @@
 package com.gtasixty.spatial;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -25,6 +26,7 @@ import android.view.Choreographer;
 import android.view.Surface;
 
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -100,6 +102,8 @@ final class CaptureGlRenderer {
     private volatile int lookMode;
     private volatile boolean taaEnabled = true;
     private volatile boolean computeFlowEnabled = true;
+    private volatile int zipDepthMode = SpatialDisplayBridge.ZIP_DEPTH_OFF;
+    private volatile int zipDepthStrengthPct = SpatialDisplayBridge.DEFAULT_DEPTH_STRENGTH_PCT;
     private volatile boolean running = true;
 
     private final Object frameLock = new Object();
@@ -118,6 +122,30 @@ final class CaptureGlRenderer {
     private final CaptureCadenceController cadence = new CaptureCadenceController();
     private final FramePacer framePacer = new FramePacer();
     private final GlobalMotionEstimator globalMotion = new GlobalMotionEstimator();
+    private final GtaDepthEnhancer gtaDepth = new GtaDepthEnhancer();
+    private ZipDepthPredictor zipPredictor;
+    private boolean hasDepthHistory = false;
+    private GtaDepthEnhancer.FrameParams latestDepthParams = new GtaDepthEnhancer.FrameParams();
+
+    // Secondary EGLSurface for zero-copy Meta Spatial SDK StereoMode.LeftRight layer
+    private Surface boundStereoSurface = null;
+    private EGLSurface eglStereoSurface = EGL14.EGL_NO_SURFACE;
+    private int stereoSurfW = 0;
+    private int stereoSurfH = 0;
+    private final int[] stereoDim = new int[2];
+
+    // On-demand monoscopic frame snapshot for Jimmy AI when stereo layer is active
+    private final Object snapLock = new Object();
+    private volatile boolean snapRequested = false;
+    private int snapW = 512;
+    private int snapH = 288;
+    private byte[] snapRgbaOut = null;
+    private CountDownLatch snapLatch = null;
+    private int texSnap = 0;
+    private int fboSnap = 0;
+    private int snapAllocW = 0;
+    private int snapAllocH = 0;
+    private ByteBuffer snapReadBuf;
 
     // Choreographer VSync tracking on main looper
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -238,6 +266,32 @@ final class CaptureGlRenderer {
     private int uRcasSuperRes = -1;
     private int uRcasLookMode = -1;
 
+    private int progBlit = 0;
+    private int uBlitTex = -1;
+
+    private int progDepthFuse = 0;
+    private int uDFZipDepth = -1;
+    private int uDFCurrLuma = -1;
+    private int uDFFlow = -1;
+    private int uDFPrevDepth = -1;
+    private int uDFCurrColor = -1;
+    private int uDFZipTexel = -1;
+    private int uDFLumaTexel = -1;
+    private int uDFGtaWeights = -1;
+    private int uDFFoeAndMotion = -1;
+    private int uDFGlobalMotion = -1;
+    private int uDFHasHistory = -1;
+
+    private int progStereoDibr = 0;
+    private int uSDEnhancedTex = -1;
+    private int uSDDepthTex = -1;
+    private int uSDFlowTex = -1;
+    private int uSDEyeSign = -1;
+    private int uSDMaxDispUv = -1;
+    private int uSDConvDepth = -1;
+    private int uSDSubFrameFlowOff = -1;
+    private int uSDTexelSize = -1;
+
     // Multi-frame-generation sub-frame scheduler (FG90 3x & FG120 2x/4x, owned by glThread)
     private int fgPendingPhase = 0;
     private int fgSubFrameCount = 2;
@@ -264,6 +318,17 @@ final class CaptureGlRenderer {
     private int texFlowPrev = 0, fboFlowPrev = 0;
     private int texFlowTiny = 0, fboFlowTiny = 0;
     private int texLumaTiny = 0, fboLumaTiny = 0;
+
+    // ZipDepth 3D input/output textures, FBOs, and async 2-PBO RGB readback (320x192)
+    private int texDepthInput = 0, fboDepthInput = 0;
+    private int texZipDepthRaw = 0;
+    private int texDepthPrev = 0, fboDepthPrev = 0;
+    private int texDepthCurr = 0, fboDepthCurr = 0;
+    private int texEnhanced = 0, fboEnhanced = 0;
+    private final int[] depthPboIds = new int[2];
+    private final long[] depthPboFences = new long[2];
+    private final boolean[] depthPboPending = new boolean[2];
+    private int depthPboWriteIdx = 0;
 
     // Async 2-PBO readback for global camera motion (32x18 RGBA8)
     private final int[] flowPboIds = new int[2];
@@ -323,6 +388,8 @@ final class CaptureGlRenderer {
         final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
         this.taaEnabled = ds.taaEnabled;
         this.computeFlowEnabled = ds.computeFlowEnabled;
+        this.zipDepthMode = ds.zipDepthMode;
+        this.zipDepthStrengthPct = ds.zipDepthStrengthPct;
         start();
     }
 
@@ -455,6 +522,75 @@ final class CaptureGlRenderer {
         this.computeFlowEnabled = enabled;
     }
 
+    void setZipDepthMode(int mode) {
+        final int prev = this.zipDepthMode;
+        this.zipDepthMode = mode;
+        if (prev == SpatialDisplayBridge.ZIP_DEPTH_OFF && mode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+            synchronized (frameLock) {
+                resetHistoryRequested = true;
+            }
+        }
+    }
+
+    void setZipDepthStrengthPct(int strengthPct) {
+        this.zipDepthStrengthPct = Math.max(
+                SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT,
+                Math.min(SpatialDisplayBridge.MAX_DEPTH_STRENGTH_PCT, strengthPct));
+    }
+
+    /** Captures a monoscopic bottom-up->top-down JPEG from the latest enhanced frame (Jimmy AI). */
+    byte[] captureMonoscopicJpeg(int outW, int outH, int quality) {
+        if (!running || !initSuccess || outW <= 0 || outH <= 0) return null;
+        final CountDownLatch latch = new CountDownLatch(1);
+        synchronized (snapLock) {
+            snapW = outW;
+            snapH = outH;
+            snapRgbaOut = null;
+            snapLatch = latch;
+            snapRequested = true;
+        }
+        try {
+            if (!latch.await(300, TimeUnit.MILLISECONDS)) {
+                synchronized (snapLock) {
+                    if (snapLatch == latch) {
+                        snapRequested = false;
+                        snapLatch = null;
+                    }
+                }
+                return null;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+        final byte[] rgba;
+        synchronized (snapLock) {
+            rgba = snapRgbaOut;
+            snapRgbaOut = null;
+        }
+        if (rgba == null || rgba.length < outW * outH * 4) return null;
+        final int[] argb = new int[outW * outH];
+        for (int row = 0; row < outH; row++) {
+            final int srcRow = (outH - 1 - row) * outW * 4;
+            final int dstRow = row * outW;
+            for (int col = 0; col < outW; col++) {
+                final int s = srcRow + col * 4;
+                final int r = rgba[s] & 0xFF;
+                final int g = rgba[s + 1] & 0xFF;
+                final int b = rgba[s + 2] & 0xFF;
+                final int a = rgba[s + 3] & 0xFF;
+                argb[dstRow + col] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        final Bitmap bmp = Bitmap.createBitmap(argb, outW, outH, Bitmap.Config.ARGB_8888);
+        try {
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream(32 * 1024);
+            return bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos) ? baos.toByteArray() : null;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
     void setDecoderImageVScale(float vScale) {
         this.decoderImageVScale = Math.max(0.5f, Math.min(1.0f, vScale));
     }
@@ -548,9 +684,10 @@ final class CaptureGlRenderer {
 
         initSuccess = true;
         readyLatch.countDown();
+        SpatialDisplayBridge.registerFrameSnapshotProvider(this::captureMonoscopicJpeg);
         Log.i(TAG, String.format(
-                "CaptureGlRenderer initialized %dx%d mode=%d look=%d es31=%s fp16Flow=%s computeFlow=%s qcomMotion=%s",
-                width, height, enhanceMode, lookMode, es31Supported, float16FlowSupported,
+                "CaptureGlRenderer initialized %dx%d mode=%d look=%d zipDepth=%d es31=%s fp16Flow=%s computeFlow=%s qcomMotion=%s",
+                width, height, enhanceMode, lookMode, zipDepthMode, es31Supported, float16FlowSupported,
                 computeFlowSupported, qcomMotionSupported));
 
         while (running) {
@@ -596,10 +733,13 @@ final class CaptureGlRenderer {
                     resetHistoryRequested = false;
                     cadence.reset();
                     globalMotion.reset();
+                    gtaDepth.reset();
+                    if (zipPredictor != null) zipPredictor.resetHistory();
                     fgPendingPhase = 0;
                     hasTinyPrev = false;
                     lastAutoDup = false;
                     hasTaaHistory = false;
+                    hasDepthHistory = false;
                     clearFlowTextures();
                 }
                 if (!runSubFrame) {
@@ -855,10 +995,14 @@ final class CaptureGlRenderer {
         progWarp = linkProgram(VERT_FBO, FRAG_WARP);
         progTaa = linkProgram(VERT_FBO, FRAG_TAA_FOLIAGE);
         progRcas = linkProgram(VERT_FBO, FRAG_RCAS);
+        progBlit = linkProgram(VERT_FBO, FRAG_BLIT);
+        progDepthFuse = linkProgram(VERT_FBO, FRAG_DEPTH_FUSE);
+        progStereoDibr = linkProgram(VERT_FBO, FRAG_STEREO_DIBR);
 
         if (progOesCopy == 0 || (yuy2Input && progYuy2Copy == 0) || progLuma == 0 || progDownsample == 0
                 || progFlowCoarse == 0 || progFlowFine == 0 || progFlowSmooth == 0
-                || progFlowTiny == 0 || progWarp == 0 || progTaa == 0 || progRcas == 0) {
+                || progFlowTiny == 0 || progWarp == 0 || progTaa == 0 || progRcas == 0
+                || progBlit == 0 || progDepthFuse == 0 || progStereoDibr == 0) {
             return false;
         }
 
@@ -927,6 +1071,29 @@ final class CaptureGlRenderer {
         uRcasSuperRes = GLES30.glGetUniformLocation(progRcas, "uSuperRes");
         uRcasLookMode = GLES30.glGetUniformLocation(progRcas, "uLookMode");
 
+        uBlitTex = GLES30.glGetUniformLocation(progBlit, "uInputTex");
+
+        uDFZipDepth = GLES30.glGetUniformLocation(progDepthFuse, "uZipDepthTex");
+        uDFCurrLuma = GLES30.glGetUniformLocation(progDepthFuse, "uCurrLuma");
+        uDFFlow = GLES30.glGetUniformLocation(progDepthFuse, "uFlowTex");
+        uDFPrevDepth = GLES30.glGetUniformLocation(progDepthFuse, "uPrevDepthTex");
+        uDFCurrColor = GLES30.glGetUniformLocation(progDepthFuse, "uCurrColorTex");
+        uDFZipTexel = GLES30.glGetUniformLocation(progDepthFuse, "uZipTexel");
+        uDFLumaTexel = GLES30.glGetUniformLocation(progDepthFuse, "uLumaTexel");
+        uDFGtaWeights = GLES30.glGetUniformLocation(progDepthFuse, "uGtaWeights");
+        uDFFoeAndMotion = GLES30.glGetUniformLocation(progDepthFuse, "uFoeAndMotion");
+        uDFGlobalMotion = GLES30.glGetUniformLocation(progDepthFuse, "uGlobalMotion");
+        uDFHasHistory = GLES30.glGetUniformLocation(progDepthFuse, "uHasHistory");
+
+        uSDEnhancedTex = GLES30.glGetUniformLocation(progStereoDibr, "uEnhancedTex");
+        uSDDepthTex = GLES30.glGetUniformLocation(progStereoDibr, "uDepthTex");
+        uSDFlowTex = GLES30.glGetUniformLocation(progStereoDibr, "uFlowTex");
+        uSDEyeSign = GLES30.glGetUniformLocation(progStereoDibr, "uEyeSign");
+        uSDMaxDispUv = GLES30.glGetUniformLocation(progStereoDibr, "uMaxDispUv");
+        uSDConvDepth = GLES30.glGetUniformLocation(progStereoDibr, "uConvDepth");
+        uSDSubFrameFlowOff = GLES30.glGetUniformLocation(progStereoDibr, "uSubFrameFlowOff");
+        uSDTexelSize = GLES30.glGetUniformLocation(progStereoDibr, "uTexelSize");
+
         int[] pair = new int[2];
         createTexFbo(width, height, false, pair); texPrev = pair[0]; fboPrev = pair[1];
         createTexFbo(width, height, false, pair); texCurr = pair[0]; fboCurr = pair[1];
@@ -956,6 +1123,35 @@ final class CaptureGlRenderer {
         }
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
 
+        // ZipDepth 3D buffers: 320x192 input FBO + 2-PBO readback + raw R16F/R8 + 640x360 fused depth + enhanced FBO
+        createTexFbo(GtaDepthEnhancer.MODEL_W, GtaDepthEnhancer.MODEL_H, false, pair);
+        texDepthInput = pair[0];
+        fboDepthInput = pair[1];
+        texZipDepthRaw = createSingleChannelTex(
+                GtaDepthEnhancer.MODEL_W, GtaDepthEnhancer.MODEL_H, float16FlowSupported);
+        createTexFbo(FLOW_HI_W, FLOW_HI_H, float16FlowSupported, pair);
+        texDepthPrev = pair[0];
+        fboDepthPrev = pair[1];
+        createTexFbo(FLOW_HI_W, FLOW_HI_H, float16FlowSupported, pair);
+        texDepthCurr = pair[0];
+        fboDepthCurr = pair[1];
+        createTexFbo(width, height, false, pair);
+        texEnhanced = pair[0];
+        fboEnhanced = pair[1];
+
+        GLES30.glGenBuffers(2, depthPboIds, 0);
+        for (int i = 0; i < 2; i++) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, depthPboIds[i]);
+            GLES30.glBufferData(
+                    GLES30.GL_PIXEL_PACK_BUFFER,
+                    GtaDepthEnhancer.MODEL_W * GtaDepthEnhancer.MODEL_H * 4,
+                    null,
+                    GLES30.GL_STREAM_READ);
+            depthPboFences[i] = 0L;
+            depthPboPending[i] = false;
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+
         if (autoDetectDuplicates && !yuy2Input) {
             createTexFbo(TINY_W, TINY_H, false, pair); texLumaTiny = pair[0]; fboLumaTiny = pair[1];
             tinyCurrBuf = ByteBuffer.allocateDirect(TINY_W * TINY_H * 4);
@@ -975,12 +1171,29 @@ final class CaptureGlRenderer {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo);
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
         }
+        int[] depthFbos = {fboDepthPrev, fboDepthCurr};
+        GLES30.glClearColor(0.5f, 0.0f, 0.0f, 1.0f);
+        for (int fbo : depthFbos) {
+            if (fbo == 0) continue;
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo);
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
     }
 
     private void renderFrame(boolean isDup) {
         final int mode = enhanceMode;
         final int look = lookMode;
+        final int zMode = zipDepthMode;
+        final boolean depthRequested = (zMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) && (appContext != null);
+        if (depthRequested && zipPredictor == null) {
+            zipPredictor = new ZipDepthPredictor(appContext);
+        }
+        final boolean stereoActive = depthRequested
+                && zipPredictor != null
+                && zipPredictor.hasValidPrediction()
+                && SpatialDisplayBridge.isStereoLayerVisible()
+                && ensureStereoEglSurface();
 
         EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, eglDim, 0);
         EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, eglDim, 1);
@@ -998,9 +1211,9 @@ final class CaptureGlRenderer {
                 sb.append(ts[0]).append('x').append(ts[1]).append(' ');
             }
             Log.i(TAG, String.format(
-                    "Geom: eglSurface=%dx%d stream=%dx%d st=[sx=%.4f sy=%.4f tx=%.4f ty=%.4f] mode=%d textures=%s",
+                    "Geom: eglSurface=%dx%d stream=%dx%d st=[sx=%.4f sy=%.4f tx=%.4f ty=%.4f] mode=%d zipDepth=%d textures=%s",
                     surfW, surfH, width, height,
-                    stMatrix[0], stMatrix[5], stMatrix[12], stMatrix[13], mode, sb));
+                    stMatrix[0], stMatrix[5], stMatrix[12], stMatrix[13], mode, zMode, sb));
         }
         if (stMatrix[0] != lastStSx || stMatrix[5] != lastStSy                || stMatrix[12] != lastStTx || stMatrix[13] != lastStTy) {
             lastStSx = stMatrix[0];
@@ -1012,13 +1225,31 @@ final class CaptureGlRenderer {
                     stMatrix[0], stMatrix[5], stMatrix[12], stMatrix[13]));
         }
 
-
         GLES30.glBindVertexArray(vaoId);
 
         if (mode == MODE_OFF) {
             cadence.reset();
             fgPendingPhase = 0;
             hasTaaHistory = false;
+            if (depthRequested) {
+                if (!isDup || !hasDepthHistory) {
+                    rotateAndIngestUniqueFrame();
+                    runOpticalFlowPass(false);
+                    updateZipDepthAndFusion(texCurr, zMode);
+                }
+                if (stereoActive) {
+                    renderStereoEyePass(texCurr, 0.0f, 0L);
+                } else {
+                    blitTextureToTarget(texCurr, 0, surfW, surfH);
+                    EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+                }
+                maybeFulfillSnapshot(texCurr);
+                if (listener != null) listener.onFrameRendered(false);
+                if (isRecordingOrPending()) {
+                    maybeRecordOutputFrame(texCurr, surfW, surfH, false, look, false);
+                }
+                return;
+            }
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
             GLES30.glViewport(0, 0, surfW, surfH);
             if (yuy2Input) {
@@ -1034,9 +1265,12 @@ final class CaptureGlRenderer {
             }
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
             if (listener != null) listener.onFrameRendered(false);
-            if (isRecordingOrPending()) {
+            if (isRecordingOrPending() || snapRequested) {
                 copyOesToFbo(fboCurr);
-                maybeRecordOutputFrame(texCurr, surfW, surfH, false, look, false);
+                maybeFulfillSnapshot(texCurr);
+                if (isRecordingOrPending()) {
+                    maybeRecordOutputFrame(texCurr, surfW, surfH, false, look, false);
+                }
             }
             return;
         }
@@ -1045,11 +1279,33 @@ final class CaptureGlRenderer {
             cadence.reset();
             fgPendingPhase = 0;
             hasTaaHistory = false;
+            if (depthRequested) {
+                if (!isDup || !hasDepthHistory) {
+                    rotateAndIngestUniqueFrame();
+                    runOpticalFlowPass(false);
+                    updateZipDepthAndFusion(texCurr, zMode);
+                }
+                final boolean enableSr = CaptureProtocolHelper.shouldEnableSpatialSuperRes(
+                        width, height, stereoActive ? width : surfW, stereoActive ? height : surfH, mode == MODE_SUPERRES);
+                if (stereoActive) {
+                    renderRcasToTarget(texCurr, fboEnhanced, width, height, enableSr, look, false);
+                    renderStereoEyePass(texEnhanced, 0.0f, 0L);
+                    maybeFulfillSnapshot(texEnhanced);
+                } else {
+                    renderRcasToTarget(texCurr, 0, surfW, surfH, enableSr, look, false);
+                    EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+                    maybeFulfillSnapshot(texCurr);
+                }
+                if (listener != null) listener.onFrameRendered(false);
+                maybeRecordOutputFrame(texCurr, surfW, surfH, enableSr, look, false);
+                return;
+            }
             copyOesToFbo(fboCurr);
             final boolean enableSr = CaptureProtocolHelper.shouldEnableSpatialSuperRes(
                     width, height, surfW, surfH, mode == MODE_SUPERRES);
-            renderRcasToTarget(texCurr, surfW, surfH, enableSr, look, false);
+            renderRcasToTarget(texCurr, 0, surfW, surfH, enableSr, look, false);
             EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+            maybeFulfillSnapshot(texCurr);
             if (listener != null) listener.onFrameRendered(false);
             maybeRecordOutputFrame(texCurr, surfW, surfH, enableSr, look, false);
             return;
@@ -1067,17 +1323,23 @@ final class CaptureGlRenderer {
 
         boolean generated = false;
         boolean scheduleSubFrames = false;
+        float subFrameFlowOff = 0.0f;
         int displayTex = (taa && hasTaaHistory) ? texTaaCurr : texCurr;
 
         switch (action) {
             case PASSTHROUGH_REAL: {
                 if (!isDup || cadence.getUniqueCount() <= 1) {
                     rotateAndIngestUniqueFrame();
-                    if (taa && cadence.getUniqueCount() >= 2) {
+                    if ((taa && cadence.getUniqueCount() >= 2) || depthRequested) {
                         runOpticalFlowPass(false);
+                    }
+                    if (taa && cadence.getUniqueCount() >= 2) {
                         applyTaaFoliage();
                     } else {
                         hasTaaHistory = false;
+                    }
+                    if (depthRequested) {
+                        updateZipDepthAndFusion(texCurr, zMode);
                     }
                 }
                 fgPendingPhase = 0;
@@ -1091,6 +1353,7 @@ final class CaptureGlRenderer {
                     runWarpPass(1.5f, 0.85f);
                     displayTex = texMid;
                     generated = true;
+                    subFrameFlowOff = 0.5f;
                 } else {
                     displayTex = (taa && hasTaaHistory) ? texTaaCurr : texCurr;
                 }
@@ -1103,6 +1366,7 @@ final class CaptureGlRenderer {
                 runWarpPass(1.35f, 0.65f);
                 displayTex = texMid;
                 generated = true;
+                subFrameFlowOff = 0.35f;
                 fgPendingPhase = 0;
                 break;
             }
@@ -1113,6 +1377,9 @@ final class CaptureGlRenderer {
                     applyTaaFoliage();
                 } else {
                     hasTaaHistory = false;
+                }
+                if (depthRequested) {
+                    updateZipDepthAndFusion(texCurr, zMode);
                 }
                 // Always present the real frame immediately so real frames are never pre-empted.
                 displayTex = (taa && hasTaaHistory) ? texTaaCurr : texCurr;
@@ -1134,6 +1401,9 @@ final class CaptureGlRenderer {
                 } else {
                     hasTaaHistory = false;
                 }
+                if (depthRequested) {
+                    updateZipDepthAndFusion(texCurr, zMode);
+                }
                 // Real-frame-first 60->120 fps: present real frame immediately on arrival, then
                 // schedule 1 extrapolated sub-frame (+8.33 ms) afterward so real frames are never dropped.
                 displayTex = (taa && hasTaaHistory) ? texTaaCurr : texCurr;
@@ -1148,11 +1418,21 @@ final class CaptureGlRenderer {
         }
 
         final boolean enableSr = CaptureProtocolHelper.shouldEnableSpatialSuperRes(
-                width, height, surfW, surfH, superRes);
-        renderRcasToTarget(displayTex, surfW, surfH, enableSr, look, generated);
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface);
-        if (scheduleSubFrames) {
-            fgNextDueNs = framePacer.firstSubFrameDueNs(System.nanoTime());
+                width, height, stereoActive ? width : surfW, stereoActive ? height : surfH, superRes);
+        if (stereoActive) {
+            renderRcasToTarget(displayTex, fboEnhanced, width, height, enableSr, look, generated);
+            renderStereoEyePass(texEnhanced, subFrameFlowOff, 0L);
+            if (scheduleSubFrames) {
+                fgNextDueNs = framePacer.firstSubFrameDueNs(System.nanoTime());
+            }
+            maybeFulfillSnapshot(texEnhanced);
+        } else {
+            renderRcasToTarget(displayTex, 0, surfW, surfH, enableSr, look, generated);
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+            if (scheduleSubFrames) {
+                fgNextDueNs = framePacer.firstSubFrameDueNs(System.nanoTime());
+            }
+            maybeFulfillSnapshot(displayTex);
         }
         if (listener != null) listener.onFrameRendered(generated);
         maybeRecordOutputFrame(displayTex, surfW, surfH, enableSr, look, generated);
@@ -1445,6 +1725,11 @@ final class CaptureGlRenderer {
         }
         final boolean superRes = CaptureCadenceController.isSuperResMode(mode);
         final int look = lookMode;
+        final boolean stereoActive = zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                && zipPredictor != null
+                && zipPredictor.hasValidPrediction()
+                && SpatialDisplayBridge.isStereoLayerVisible()
+                && ensureStereoEglSurface();
 
         EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_WIDTH, eglDim, 0);
         EGL14.eglQuerySurface(eglDisplay, eglSurface, EGL14.EGL_HEIGHT, eglDim, 1);
@@ -1454,15 +1739,22 @@ final class CaptureGlRenderer {
         GLES30.glBindVertexArray(vaoId);
 
         final boolean enableSr = CaptureProtocolHelper.shouldEnableSpatialSuperRes(
-                width, height, surfW, surfH, superRes);
+                width, height, stereoActive ? width : surfW, stereoActive ? height : surfH, superRes);
         final float alpha = 1.0f + (float) fgPendingPhase / (float) (fgSubFrameCount + 1);
         final float confScale = (fgSubFrameCount == 1) ? 0.90f : 0.82f;
         runWarpPass(alpha, confScale);
-        renderRcasToTarget(texMid, surfW, surfH, enableSr, look, true);
-        try {
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, fgNextDueNs);
-        } catch (Throwable ignored) {}
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+        if (stereoActive) {
+            renderRcasToTarget(texMid, fboEnhanced, width, height, enableSr, look, true);
+            renderStereoEyePass(texEnhanced, alpha - 1.0f, fgNextDueNs);
+            maybeFulfillSnapshot(texEnhanced);
+        } else {
+            renderRcasToTarget(texMid, 0, surfW, surfH, enableSr, look, true);
+            try {
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, fgNextDueNs);
+            } catch (Throwable ignored) {}
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface);
+            maybeFulfillSnapshot(texMid);
+        }
         if (listener != null) listener.onFrameRendered(true);
         maybeRecordOutputFrame(texMid, surfW, surfH, enableSr, look, true);
 
@@ -1552,11 +1844,11 @@ final class CaptureGlRenderer {
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
     }
 
-    private void renderRcasToTarget(int inputTex, int targetW, int targetH,
+    private void renderRcasToTarget(int inputTex, int targetFbo, int targetW, int targetH,
                                     boolean enableSr, int look, boolean generated) {
         final float rcasStops = CaptureProtocolHelper.computeRcasSharpnessStops(RCAS_SHARPNESS, generated);
 
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo);
         GLES30.glViewport(0, 0, targetW, targetH);
         GLES30.glUseProgram(progRcas);
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
@@ -1567,7 +1859,272 @@ final class CaptureGlRenderer {
         GLES30.glUniform1f(uRcasSuperRes, enableSr ? 1.0f : 0.0f);
         GLES30.glUniform1f(uRcasLookMode, (float) look);
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+    }
 
+    private void blitTextureToTarget(int inputTex, int targetFbo, int targetW, int targetH) {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo);
+        GLES30.glViewport(0, 0, targetW, targetH);
+        GLES30.glUseProgram(progBlit);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, inputTex);
+        GLES30.glUniform1i(uBlitTex, 0);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    private void updateZipDepthAndFusion(int colorTex, int zMode) {
+        if (zipPredictor == null) return;
+
+        // 1. Poll any finished async PBO readback and feed ZipDepth worker thread if idle.
+        pollDepthInputPbo();
+
+        // 2. Upload newest normalized inverse-depth prediction if available.
+        final ByteBuffer latestDepth = zipPredictor.pollLatestDepth(float16FlowSupported);
+        if (latestDepth != null) {
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texZipDepthRaw);
+            GLES30.glTexSubImage2D(
+                    GLES30.GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    GtaDepthEnhancer.MODEL_W,
+                    GtaDepthEnhancer.MODEL_H,
+                    GLES30.GL_RED,
+                    float16FlowSupported ? GLES30.GL_HALF_FLOAT : GLES30.GL_UNSIGNED_BYTE,
+                    latestDepth);
+        }
+
+        // 3. Enqueue next 320x192 PBO readback if ZipDepth worker is ready.
+        if (zipPredictor.isReadyForFrame()) {
+            enqueueDepthInputPbo(colorTex);
+        }
+
+        // 4. Analyze GTA camera/motion state and fuse ZipDepth + flow parallax + ego priors @ 640x360.
+        latestDepthParams = gtaDepth.analyzeGtaFrame(
+                zMode,
+                zipDepthStrengthPct,
+                globalMotion.getTx(),
+                globalMotion.getTy(),
+                globalMotion.getSx(),
+                globalMotion.getSy(),
+                flowTinyBytes,
+                TINY_W,
+                TINY_H,
+                MAX_UV);
+
+        if (zipPredictor.hasValidPrediction()) {
+            final int tmpT = texDepthPrev; texDepthPrev = texDepthCurr; texDepthCurr = tmpT;
+            final int tmpF = fboDepthPrev; fboDepthPrev = fboDepthCurr; fboDepthCurr = tmpF;
+
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboDepthCurr);
+            GLES30.glViewport(0, 0, FLOW_HI_W, FLOW_HI_H);
+            GLES30.glUseProgram(progDepthFuse);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texZipDepthRaw);
+            GLES30.glUniform1i(uDFZipDepth, 0);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texLumaHiCurr);
+            GLES30.glUniform1i(uDFCurrLuma, 1);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFlowPrev);
+            GLES30.glUniform1i(uDFFlow, 2);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texDepthPrev);
+            GLES30.glUniform1i(uDFPrevDepth, 3);
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE4);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, colorTex);
+            GLES30.glUniform1i(uDFCurrColor, 4);
+
+            GLES30.glUniform2f(uDFZipTexel, 1.0f / GtaDepthEnhancer.MODEL_W, 1.0f / GtaDepthEnhancer.MODEL_H);
+            GLES30.glUniform2f(uDFLumaTexel, 1.0f / FLOW_HI_W, 1.0f / FLOW_HI_H);
+            GLES30.glUniform4f(uDFGtaWeights,
+                    latestDepthParams.carWeight,
+                    latestDepthParams.playerWeight,
+                    latestDepthParams.fwdMotionWeight,
+                    latestDepthParams.groundWeight);
+            GLES30.glUniform4f(uDFFoeAndMotion,
+                    latestDepthParams.foeX,
+                    latestDepthParams.horizonV,
+                    latestDepthParams.steerShiftX,
+                    latestDepthParams.fwdExpansion);
+            GLES30.glUniform4f(uDFGlobalMotion,
+                    globalMotion.getTx(), globalMotion.getTy(),
+                    globalMotion.getSx(), globalMotion.getSy());
+            GLES30.glUniform1f(uDFHasHistory, hasDepthHistory ? 1.0f : 0.0f);
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+            hasDepthHistory = true;
+        }
+    }
+
+    private void pollDepthInputPbo() {
+        final int readIdx = 1 - depthPboWriteIdx;
+        if (!depthPboPending[readIdx]) return;
+        final long fence = depthPboFences[readIdx];
+        if (fence != 0L) {
+            final int waitRes = GLES30.glClientWaitSync(fence, 0, 0L);
+            if (waitRes == GLES30.GL_TIMEOUT_EXPIRED) {
+                return;
+            }
+            GLES30.glDeleteSync(fence);
+            depthPboFences[readIdx] = 0L;
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, depthPboIds[readIdx]);
+        final ByteBuffer mapped = (ByteBuffer) GLES30.glMapBufferRange(
+                GLES30.GL_PIXEL_PACK_BUFFER,
+                0,
+                GtaDepthEnhancer.MODEL_W * GtaDepthEnhancer.MODEL_H * 4,
+                GLES30.GL_MAP_READ_BIT);
+        if (mapped != null) {
+            zipPredictor.trySubmitBottomUpRgba(mapped);
+            GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+        depthPboPending[readIdx] = false;
+    }
+
+    private void enqueueDepthInputPbo(int colorTex) {
+        if (depthPboPending[depthPboWriteIdx]) return;
+        blitTextureToTarget(colorTex, fboDepthInput, GtaDepthEnhancer.MODEL_W, GtaDepthEnhancer.MODEL_H);
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, depthPboIds[depthPboWriteIdx]);
+        GLES30.glReadPixels(
+                0, 0,
+                GtaDepthEnhancer.MODEL_W, GtaDepthEnhancer.MODEL_H,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+        if (depthPboFences[depthPboWriteIdx] != 0L) {
+            GLES30.glDeleteSync(depthPboFences[depthPboWriteIdx]);
+        }
+        depthPboFences[depthPboWriteIdx] = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        depthPboPending[depthPboWriteIdx] = true;
+        depthPboWriteIdx = 1 - depthPboWriteIdx;
+    }
+
+    private boolean ensureStereoEglSurface() {
+        final Surface target = SpatialDisplayBridge.getStereoVideoSurface();
+        if (target == null || !target.isValid() || eglConfig == null) {
+            releaseStereoEglSurface();
+            return false;
+        }
+        if (target == boundStereoSurface && eglStereoSurface != EGL14.EGL_NO_SURFACE) {
+            return true;
+        }
+        releaseStereoEglSurface();
+        try {
+            final int[] surfAttribs = {EGL14.EGL_NONE};
+            eglStereoSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, target, surfAttribs, 0);
+            if (eglStereoSurface == EGL14.EGL_NO_SURFACE) {
+                return false;
+            }
+            boundStereoSurface = target;
+            EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_WIDTH, stereoDim, 0);
+            EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_HEIGHT, stereoDim, 1);
+            stereoSurfW = stereoDim[0] > 0 ? stereoDim[0] : 3840;
+            stereoSurfH = stereoDim[1] > 0 ? stereoDim[1] : 1080;
+            Log.i(TAG, String.format(Locale.US, "Bound StereoMode.LeftRight EGLSurface (%dx%d)", stereoSurfW, stereoSurfH));
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to create stereo EGLSurface: " + t.getMessage());
+            releaseStereoEglSurface();
+            return false;
+        }
+    }
+
+    private void releaseStereoEglSurface() {
+        if (eglStereoSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            try {
+                if (eglSurface != EGL14.EGL_NO_SURFACE && eglContext != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+                }
+                EGL14.eglDestroySurface(eglDisplay, eglStereoSurface);
+            } catch (Throwable ignored) {}
+        }
+        eglStereoSurface = EGL14.EGL_NO_SURFACE;
+        boundStereoSurface = null;
+        stereoSurfW = 0;
+        stereoSurfH = 0;
+    }
+
+    private void renderStereoEyePass(int enhancedTex, float subFrameFlowOff, long presentationTimeNs) {
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglStereoSurface, eglStereoSurface, eglContext)) {
+            Log.w(TAG, "eglMakeCurrent(stereoSurface) failed");
+            releaseStereoEglSurface();
+            return;
+        }
+        EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_WIDTH, stereoDim, 0);
+        EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_HEIGHT, stereoDim, 1);
+        final int sw = stereoDim[0] > 0 ? stereoDim[0] : stereoSurfW;
+        final int sh = stereoDim[1] > 0 ? stereoDim[1] : stereoSurfH;
+        final int halfW = Math.max(1, sw / 2);
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        GLES30.glUseProgram(progStereoDibr);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, enhancedTex);
+        GLES30.glUniform1i(uSDEnhancedTex, 0);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texDepthCurr);
+        GLES30.glUniform1i(uSDDepthTex, 1);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFlowPrev);
+        GLES30.glUniform1i(uSDFlowTex, 2);
+        GLES30.glUniform1f(uSDMaxDispUv, latestDepthParams.maxDisparityUv);
+        GLES30.glUniform1f(uSDConvDepth, latestDepthParams.convergenceDepth);
+        GLES30.glUniform1f(uSDSubFrameFlowOff, subFrameFlowOff);
+        GLES30.glUniform2f(uSDTexelSize, 1.0f / width, 1.0f / height);
+
+        // Left Eye (left half of StereoMode.LeftRight surface)
+        GLES30.glViewport(0, 0, halfW, sh);
+        GLES30.glUniform1f(uSDEyeSign, -1.0f);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+
+        // Right Eye (right half of StereoMode.LeftRight surface)
+        GLES30.glViewport(halfW, 0, sw - halfW, sh);
+        GLES30.glUniform1f(uSDEyeSign, 1.0f);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+
+        if (presentationTimeNs > 0L) {
+            try {
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, eglStereoSurface, presentationTimeNs);
+            } catch (Throwable ignored) {}
+        }
+        EGL14.eglSwapBuffers(eglDisplay, eglStereoSurface);
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+    }
+
+    private void maybeFulfillSnapshot(int sourceTex) {
+        if (!snapRequested) return;
+        final int targetW;
+        final int targetH;
+        final CountDownLatch latch;
+        synchronized (snapLock) {
+            if (!snapRequested) return;
+            targetW = snapW;
+            targetH = snapH;
+            latch = snapLatch;
+            snapRequested = false;
+        }
+        if (fboSnap == 0 || snapAllocW != targetW || snapAllocH != targetH) {
+            if (fboSnap != 0) GLES30.glDeleteFramebuffers(1, new int[]{fboSnap}, 0);
+            if (texSnap != 0) GLES30.glDeleteTextures(1, new int[]{texSnap}, 0);
+            final int[] pair = new int[2];
+            createTexFbo(targetW, targetH, false, pair);
+            texSnap = pair[0];
+            fboSnap = pair[1];
+            snapAllocW = targetW;
+            snapAllocH = targetH;
+            snapReadBuf = ByteBuffer.allocateDirect(targetW * targetH * 4).order(ByteOrder.nativeOrder());
+        }
+        blitTextureToTarget(sourceTex, fboSnap, targetW, targetH);
+        snapReadBuf.clear();
+        GLES30.glReadPixels(0, 0, targetW, targetH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, snapReadBuf);
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        snapReadBuf.rewind();
+        final byte[] out = new byte[targetW * targetH * 4];
+        snapReadBuf.get(out);
+        synchronized (snapLock) {
+            snapRgbaOut = out;
+        }
+        if (latch != null) latch.countDown();
     }
 
 
@@ -1609,7 +2166,7 @@ final class CaptureGlRenderer {
             stopRecordingInternal();
             return;
         }
-        renderRcasToTarget(inputTex, recordW, recordH, enableSr, look, generated);
+        renderRcasToTarget(inputTex, 0, recordW, recordH, enableSr, look, generated);
         try {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglRecordSurface, ptsNs);
         } catch (Throwable ignored) {}
@@ -1812,6 +2369,19 @@ final class CaptureGlRenderer {
         outTexFbo[1] = fbo;
     }
 
+    private static int createSingleChannelTex(int w, int h, boolean float16) {
+        int[] ids = new int[1];
+        GLES30.glGenTextures(1, ids, 0);
+        int tex = ids[0];
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
+        GLES30.glTexStorage2D(GLES30.GL_TEXTURE_2D, 1, float16 ? GLES30.GL_R16F : GLES30.GL_R8, w, h);
+        return tex;
+    }
+
     private static int compileShader(int type, String src) {
         int shader = GLES30.glCreateShader(type);
         GLES30.glShaderSource(shader, src);
@@ -1868,7 +2438,13 @@ final class CaptureGlRenderer {
     }
 
     private void cleanupGl() {
+        SpatialDisplayBridge.registerFrameSnapshotProvider(null);
         stopRecordingInternal();
+        releaseStereoEglSurface();
+        if (zipPredictor != null) {
+            zipPredictor.close();
+            zipPredictor = null;
+        }
         if (decoderSurface != null) {
             try { decoderSurface.release(); } catch (Exception ignored) {}
             decoderSurface = null;
@@ -1884,12 +2460,17 @@ final class CaptureGlRenderer {
                 GLES30.glDeleteSync(flowPboFences[i]);
                 flowPboFences[i] = 0L;
             }
+            if (depthPboFences[i] != 0L) {
+                GLES30.glDeleteSync(depthPboFences[i]);
+                depthPboFences[i] = 0L;
+            }
         }
         GLES30.glDeleteBuffers(2, flowPboIds, 0);
+        GLES30.glDeleteBuffers(2, depthPboIds, 0);
 
         int[] progs = {progOesCopy, progYuy2Copy, progLuma, progDownsample, progFlowCoarse,
                 progFlowFine, progCompCoarse, progCompFine, progFlowSmooth, progFlowTiny,
-                progWarp, progTaa, progRcas};
+                progWarp, progTaa, progRcas, progBlit, progDepthFuse, progStereoDibr};
         for (int p : progs) {
             if (p != 0) GLES30.glDeleteProgram(p);
         }
@@ -1897,13 +2478,15 @@ final class CaptureGlRenderer {
         int[] fbos = {fboPrev, fboCurr, fboMid, fboTaaPrev, fboTaaCurr,
                 fboLumaHiPrev, fboLumaHiCurr, fboLumaLoPrev, fboLumaLoCurr,
                 fboFlowCoarse, fboFlowBwdRaw, fboFlowBwd, fboFlowFine, fboFlowSmooth,
-                fboFlowPrev, fboFlowTiny, fboLumaTiny};
+                fboFlowPrev, fboFlowTiny, fboLumaTiny,
+                fboDepthInput, fboDepthPrev, fboDepthCurr, fboEnhanced, fboSnap};
         GLES30.glDeleteFramebuffers(fbos.length, fbos, 0);
 
         int[] texs = {oesTexId, texYuy2, texPrev, texCurr, texMid, texTaaPrev, texTaaCurr,
                 texLumaHiPrev, texLumaHiCurr, texLumaLoPrev, texLumaLoCurr,
                 texFlowCoarse, texFlowBwdRaw, texFlowBwd, texFlowFine, texFlowSmooth,
-                texFlowPrev, texFlowTiny, texLumaTiny};
+                texFlowPrev, texFlowTiny, texLumaTiny,
+                texDepthInput, texZipDepthRaw, texDepthPrev, texDepthCurr, texEnhanced, texSnap};
         GLES30.glDeleteTextures(texs.length, texs, 0);
 
         if (vboId != 0) GLES30.glDeleteBuffers(1, new int[]{vboId}, 0);
@@ -2663,5 +3246,179 @@ final class CaptureGlRenderer {
             + "    pix = mix(vec3(y1), pix, 1.12);\n"
             + "  }\n"
             + "  fragColor = vec4(clamp(pix, 0.0, 1.0), 1.0);\n"
+            + "}\n";
+
+    static final String FRAG_BLIT = "#version 300 es\n"
+            + "precision mediump float;\n"
+            + "in vec2 vUv;\n"
+            + "uniform sampler2D uInputTex;\n"
+            + "out vec4 fragColor;\n"
+            + "void main() {\n"
+            + "  fragColor = vec4(texture(uInputTex, vUv).rgb, 1.0);\n"
+            + "}\n";
+
+    // 640x360 GTA-enhanced ZipDepth fusion: joint bilateral upsample + forward-motion parallax
+    // + stationarity-gated ego-car / ego-player locking + ground floor + HUD/subtitle mask.
+    static final String FRAG_DEPTH_FUSE = "#version 300 es\n"
+            + "precision highp float;\n"
+            + "in vec2 vUv;\n"
+            + "uniform sampler2D uZipDepthTex;\n"
+            + "uniform sampler2D uCurrLuma;\n"
+            + "uniform sampler2D uFlowTex;\n"
+            + "uniform sampler2D uPrevDepthTex;\n"
+            + "uniform sampler2D uCurrColorTex;\n"
+            + "uniform vec2 uZipTexel;\n"
+            + "uniform vec2 uLumaTexel;\n"
+            + "uniform vec4 uGtaWeights;\n"
+            + "uniform vec4 uFoeAndMotion;\n"
+            + "uniform vec4 uGlobalMotion;\n"
+            + "uniform float uHasHistory;\n"
+            + "out vec4 fragColor;\n"
+            + "const float MAX_UV = 0.20;\n"
+            + "vec2 decodeFlow(vec2 r) { return (r - (128.0 / 255.0)) * 2.0 * MAX_UV; }\n"
+            + "void main() {\n"
+            + "  float cLuma = texture(uCurrLuma, vUv).r;\n"
+            + "  float dSum = 0.0;\n"
+            + "  float wSum = 0.0;\n"
+            + "  for (int dy = -1; dy <= 1; dy++) {\n"
+            + "    for (int dx = -1; dx <= 1; dx++) {\n"
+            + "      vec2 uvZ = clamp(vUv + vec2(float(dx), float(dy)) * uZipTexel, vec2(0.002), vec2(0.998));\n"
+            + "      float dz = texture(uZipDepthTex, uvZ).r;\n"
+            + "      float nl = texture(uCurrLuma, uvZ).r;\n"
+            + "      float wSp = (dx == 0 && dy == 0) ? 1.0 : ((abs(dx) + abs(dy) == 1) ? 0.65 : 0.40);\n"
+            + "      float wLu = exp(-abs(nl - cLuma) * 14.0);\n"
+            + "      float w = wSp * wLu;\n"
+            + "      dSum += dz * w;\n"
+            + "      wSum += w;\n"
+            + "    }\n"
+            + "  }\n"
+            + "  float dZip = clamp(dSum / max(wSum, 1e-4), 0.0, 1.0);\n"
+            + "  vec4 flowSample = texture(uFlowTex, vUv);\n"
+            + "  vec2 flow = decodeFlow(flowSample.rg);\n"
+            + "  float flowConf = flowSample.a;\n"
+            + "  vec2 pan = uGlobalMotion.xy;\n"
+            + "  vec2 localFlow = flow - pan;\n"
+            + "  float flowMag = length(flow);\n"
+            + "  float localMag = length(localFlow);\n"
+            + "  float sceneMove = clamp((uFoeAndMotion.w - 0.003) * 45.0, 0.0, 1.0);\n"
+            + "  float egoStill = smoothstep(0.022, 0.004, flowMag) * smoothstep(0.018, 0.003, localMag);\n"
+            + "  vec2 foe = uFoeAndMotion.xy;\n"
+            + "  vec2 rel = vUv - foe;\n"
+            + "  float r2 = dot(rel, rel);\n"
+            + "  float radialInvZ = max(0.0, -dot(localFlow, rel) / max(r2, 0.018));\n"
+            + "  float dMotion = clamp(radialInvZ * 3.8, 0.0, 1.0);\n"
+            + "  float motionGate = uGtaWeights.z * sceneMove * smoothstep(0.25, 0.70, flowConf) * smoothstep(0.05, 0.25, length(rel));\n"
+            + "  float skyPin = smoothstep(uFoeAndMotion.y + 0.08, uFoeAndMotion.y + 0.24, vUv.y);\n"
+            + "  dMotion *= (1.0 - skyPin * 0.85);\n"
+            + "  float belowHorizon = clamp((uFoeAndMotion.y - vUv.y) / max(uFoeAndMotion.y, 0.25), 0.0, 1.0);\n"
+            + "  float dGroundFloor = pow(belowHorizon, 1.25) * 0.62 * uGtaWeights.w;\n"
+            + "  float carV = clamp((vUv.y - 0.05) / 0.32, 0.0, 1.0);\n"
+            + "  float carHalfW = mix(0.20, 0.11, carV);\n"
+            + "  float carDx = abs(vUv.x - (0.50 + uFoeAndMotion.z)) / carHalfW;\n"
+            + "  float carDy = abs(vUv.y - 0.20) / 0.16;\n"
+            + "  float carSpatial = smoothstep(1.15, 0.45, length(vec2(carDx, carDy)));\n"
+            + "  float carZipGate = smoothstep(0.18, 0.42, dZip);\n"
+            + "  float carMask = uGtaWeights.x * carSpatial * mix(0.35, 1.0, egoStill) * mix(0.25, 1.0, carZipGate);\n"
+            + "  float carTargetDepth = mix(0.84, 0.66, carV);\n"
+            + "  float playerV = clamp((vUv.y - 0.03) / 0.49, 0.0, 1.0);\n"
+            + "  float playerHalfW = mix(0.085, 0.055, playerV);\n"
+            + "  float playerDx = abs(vUv.x - 0.48) / playerHalfW;\n"
+            + "  float playerDy = abs(vUv.y - 0.26) / 0.24;\n"
+            + "  float playerSpatial = smoothstep(1.10, 0.40, length(vec2(playerDx, playerDy)));\n"
+            + "  float playerZipGate = smoothstep(0.18, 0.42, dZip);\n"
+            + "  float playerMask = uGtaWeights.y * playerSpatial * mix(0.35, 1.0, egoStill) * mix(0.25, 1.0, playerZipGate);\n"
+            + "  float playerTargetDepth = mix(0.86, 0.72, playerV);\n"
+            + "  float d = max(dZip, dGroundFloor);\n"
+            + "  d = mix(d, max(d, dMotion), 0.38 * motionGate);\n"
+            + "  d = mix(d, max(d, carTargetDepth), clamp(carMask, 0.0, 0.78));\n"
+            + "  d = mix(d, max(d, playerTargetDepth), clamp(playerMask, 0.0, 0.78));\n"
+            + "  float hud1 = smoothstep(0.255, 0.235, vUv.x) * smoothstep(0.295, 0.275, vUv.y);\n"
+            + "  float hud2 = smoothstep(0.755, 0.775, vUv.x) * smoothstep(0.765, 0.785, vUv.y);\n"
+            + "  float hud3 = smoothstep(0.024, 0.015, abs(vUv.x - 0.5)) * smoothstep(0.036, 0.025, abs(vUv.y - 0.5));\n"
+            + "  float hMask = clamp(max(hud1, max(hud2, hud3)), 0.0, 1.0);\n"
+            + "  if (vUv.y > 0.04 && vUv.y < 0.16 && vUv.x > 0.26 && vUv.x < 0.74 && flowMag < 0.0025) {\n"
+            + "    float lL = texture(uCurrLuma, vUv - vec2(uLumaTexel.x, 0.0)).r;\n"
+            + "    float lR = texture(uCurrLuma, vUv + vec2(uLumaTexel.x, 0.0)).r;\n"
+            + "    float lD = texture(uCurrLuma, vUv - vec2(0.0, uLumaTexel.y)).r;\n"
+            + "    float lU = texture(uCurrLuma, vUv + vec2(0.0, uLumaTexel.y)).r;\n"
+            + "    float edge = abs(lR - lL) + abs(lU - lD);\n"
+            + "    float bright = texture(uCurrColorTex, vUv).g;\n"
+            + "    float subMask = smoothstep(0.18, 0.45, edge) * smoothstep(0.55, 0.85, bright);\n"
+            + "    hMask = max(hMask, subMask);\n"
+            + "  }\n"
+            + "  if (uHasHistory > 0.5) {\n"
+            + "    vec2 prevUv = vUv + flow;\n"
+            + "    if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {\n"
+            + "      float prevD = texture(uPrevDepthTex, prevUv).r;\n"
+            + "      float diff = abs(d - prevD);\n"
+            + "      float tW = clamp(0.68 * flowConf * smoothstep(0.32, 0.04, diff), 0.0, 0.68);\n"
+            + "      d = mix(d, prevD, tW);\n"
+            + "    }\n"
+            + "  }\n"
+            + "  fragColor = vec4(clamp(d, 0.0, 1.0), hMask, 0.0, 1.0);\n"
+            + "}\n";
+
+    // Front-to-back 9-step stereo DIBR shader with disocclusion background fill, border comfort
+    // windowing, HUD convergence pinning, and FG sub-frame flow advection.
+    static final String FRAG_STEREO_DIBR = "#version 300 es\n"
+            + "precision highp float;\n"
+            + "in vec2 vUv;\n"
+            + "uniform sampler2D uEnhancedTex;\n"
+            + "uniform sampler2D uDepthTex;\n"
+            + "uniform sampler2D uFlowTex;\n"
+            + "uniform float uEyeSign;\n"
+            + "uniform float uMaxDispUv;\n"
+            + "uniform float uConvDepth;\n"
+            + "uniform float uSubFrameFlowOff;\n"
+            + "uniform vec2 uTexelSize;\n"
+            + "out vec4 fragColor;\n"
+            + "const float MAX_UV = 0.20;\n"
+            + "vec2 decodeFlow(vec2 r) { return (r - (128.0 / 255.0)) * 2.0 * MAX_UV; }\n"
+            + "vec2 sampleDepthHud(vec2 uv) {\n"
+            + "  vec2 duv = uv;\n"
+            + "  if (abs(uSubFrameFlowOff) > 1e-4) {\n"
+            + "    vec2 f = decodeFlow(texture(uFlowTex, uv).rg);\n"
+            + "    duv = clamp(uv + uSubFrameFlowOff * f, vec2(0.001), vec2(0.999));\n"
+            + "  }\n"
+            + "  return texture(uDepthTex, duv).rg;\n"
+            + "}\n"
+            + "void main() {\n"
+            + "  vec2 dh0 = sampleDepthHud(vUv);\n"
+            + "  if (dh0.y >= 0.95) {\n"
+            + "    fragColor = vec4(texture(uEnhancedTex, vUv).rgb, 1.0);\n"
+            + "    return;\n"
+            + "  }\n"
+            + "  float edgeFade = smoothstep(0.0, 0.035, vUv.x) * smoothstep(1.0, 0.965, vUv.x);\n"
+            + "  bool hit = false;\n"
+            + "  float hitUvX = vUv.x;\n"
+            + "  float minBgDepth = 2.0;\n"
+            + "  float minBgUvX = vUv.x;\n"
+            + "  for (int i = 0; i < 9; i++) {\n"
+            + "    float ds = 1.0 - float(i) * 0.125;\n"
+            + "    float p = ds - uConvDepth;\n"
+            + "    if (p > 0.0) p *= edgeFade;\n"
+            + "    float candX = clamp(vUv.x + uEyeSign * uMaxDispUv * p, 0.001, 0.999);\n"
+            + "    vec2 dh = sampleDepthHud(vec2(candX, vUv.y));\n"
+            + "    if (dh.y < 0.5 && dh.x < minBgDepth) {\n"
+            + "      minBgDepth = dh.x;\n"
+            + "      minBgUvX = candX;\n"
+            + "    }\n"
+            + "    if (dh.x >= ds - 0.045) {\n"
+            + "      float hp = dh.x - uConvDepth;\n"
+            + "      if (hp > 0.0) hp *= edgeFade;\n"
+            + "      hitUvX = clamp(vUv.x + uEyeSign * uMaxDispUv * hp * (1.0 - dh.y), 0.001, 0.999);\n"
+            + "      hit = true;\n"
+            + "      break;\n"
+            + "    }\n"
+            + "  }\n"
+            + "  if (hit) {\n"
+            + "    fragColor = vec4(texture(uEnhancedTex, vec2(hitUvX, vUv.y)).rgb, 1.0);\n"
+            + "  } else {\n"
+            + "    float stepX = uTexelSize.x * 2.0;\n"
+            + "    vec3 cL = texture(uEnhancedTex, vec2(clamp(minBgUvX - stepX, 0.001, 0.999), vUv.y)).rgb;\n"
+            + "    vec3 cC = texture(uEnhancedTex, vec2(minBgUvX, vUv.y)).rgb;\n"
+            + "    vec3 cR = texture(uEnhancedTex, vec2(clamp(minBgUvX + stepX, 0.001, 0.999), vUv.y)).rgb;\n"
+            + "    fragColor = vec4(0.25 * cL + 0.50 * cC + 0.25 * cR, 1.0);\n"
+            + "  }\n"
             + "}\n";
 }

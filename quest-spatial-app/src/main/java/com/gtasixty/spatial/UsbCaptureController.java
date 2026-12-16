@@ -150,6 +150,16 @@ final class UsbCaptureController {
         if (gl != null) gl.setComputeFlowEnabled(enabled);
     }
 
+    void setZipDepthMode(int mode) {
+        CaptureGlRenderer gl = captureGl;
+        if (gl != null) gl.setZipDepthMode(mode);
+    }
+
+    void setZipDepthStrengthPct(int strengthPct) {
+        CaptureGlRenderer gl = captureGl;
+        if (gl != null) gl.setZipDepthStrengthPct(strengthPct);
+    }
+
     void start(Surface outputSurface, int enhanceMode, int lookMode) {
         if (outputSurface == null || !outputSurface.isValid()) {
             deliverError("Cannot start USB capture: display surface unavailable.");

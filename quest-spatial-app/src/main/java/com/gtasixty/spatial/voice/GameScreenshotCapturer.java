@@ -15,6 +15,8 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.WebView;
 
+import com.gtasixty.spatial.SpatialDisplayBridge;
+
 import java.io.ByteArrayOutputStream;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +53,13 @@ final class GameScreenshotCapturer {
 
     byte[] captureJpegBytes() {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return null;
+
+        // Path 0: When the StereoMode.LeftRight layer is active in front of MainActivity, grab a
+        // clean monoscopic frame directly from CaptureGlRenderer's enhanced FBO.
+        if (SpatialDisplayBridge.isStereoLayerVisible()) {
+            final byte[] glBytes = SpatialDisplayBridge.captureActiveRendererJpeg(OUT_W, OUT_H, JPEG_QUALITY);
+            if (glBytes != null && glBytes.length > 0) return glBytes;
+        }
 
         // Path 1: Hardware-scaled PixelCopy directly from the game SurfaceView
         if (isSurfaceViewActive()) {

@@ -134,6 +134,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Button captureCodecBtn;
     private Button enhanceBtn;
     private Button lookBtn;
+    private Button zipDepthBtn;
     private Button captureHzBtn;
     private Button captureSourceBtn;
     // "Hold session": re-send the current pad state every ~20 s so the console never decides the
@@ -238,6 +239,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } else if ((streaming.get() || isUsbCaptureRunning()) && hudBar != null) {
             hudBar.setVisibility(View.GONE);
         }
+        syncMenuOverlayOpen();
+    };
+    private final Runnable autoHideHudForStereoRunnable = () -> {
+        if (directMode || psRemoteMode) return;
+        if (SpatialDisplayBridge.getSettings().zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_OFF) return;
+        if (displayControls != null && displayControls.getVisibility() == View.VISIBLE) return;
+        if ((streaming.get() || isUsbCaptureRunning()) && hudBar != null && hudBar.getVisibility() == View.VISIBLE) {
+            hudBar.setVisibility(View.GONE);
+            syncMenuOverlayOpen();
+        }
     };
     private final SpatialDisplayBridge.ControllerVisibilityListener controllerVisibilityListener = visible -> {
         uiHandler.removeCallbacks(autoHideOnControllerRunnable);
@@ -246,8 +257,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     };
 
+    private void syncMenuOverlayOpen() {
+        final boolean open = (hudBar != null && hudBar.getVisibility() == View.VISIBLE)
+                || (displayControls != null && displayControls.getVisibility() == View.VISIBLE);
+        SpatialDisplayBridge.setMenuOverlayOpen(open);
+    }
+
+    private void scheduleStereoHudAutoHide() {
+        uiHandler.removeCallbacks(autoHideHudForStereoRunnable);
+        if (!directMode && !psRemoteMode
+                && SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+            uiHandler.postDelayed(autoHideHudForStereoRunnable, 4000L);
+        }
+    }
+
     void notifyMenuOpenedOrInteracted() {
         uiHandler.removeCallbacks(autoHideOnControllerRunnable);
+        uiHandler.removeCallbacks(autoHideHudForStereoRunnable);
         if (SpatialDisplayBridge.isVirtualXboxControllerVisible()
                 && SpatialDisplayBridge.getSettings().autoHideMenuOnController) {
             uiHandler.postDelayed(autoHideOnControllerRunnable, AUTO_HIDE_AFTER_MANUAL_OPEN_MS);
@@ -283,15 +309,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (gl != null) {
             gl.setTaaEnabled(settings.taaEnabled);
             gl.setComputeFlowEnabled(settings.computeFlowEnabled);
+            gl.setZipDepthMode(settings.zipDepthMode);
+            gl.setZipDepthStrengthPct(settings.zipDepthStrengthPct);
         }
         if (usbCapture != null) {
             usbCapture.setTaaEnabled(settings.taaEnabled);
             usbCapture.setComputeFlowEnabled(settings.computeFlowEnabled);
+            usbCapture.setZipDepthMode(settings.zipDepthMode);
+            usbCapture.setZipDepthStrengthPct(settings.zipDepthStrengthPct);
         }
-        Log.i(TAG, String.format("Spatial settings applied: scale=%s taa=%s computeFlow=%s",
+        if (zipDepthBtn != null) {
+            uiHandler.post(() -> {
+                if (zipDepthBtn == null) return;
+                final boolean on = settings.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+                zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthShortLabel(settings.zipDepthMode));
+                zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
+            });
+        }
+        SpatialDisplayBridge.setStreamStereoCapable(
+                !directMode && !psRemoteMode && (gl != null || isUsbCaptureRunning()));
+        if (!captureMode && !directMode && !psRemoteMode && streaming.get() && gl == null
+                && settings.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+            setStatus("3D enabled \u2014 reconnect PC stream to activate 3D depth");
+        }
+        Log.i(TAG, String.format("Spatial settings applied: scale=%s taa=%s computeFlow=%s zipDepth=%s(%d%%)",
                 SpatialDisplayBridge.panelScaleLabel(settings.panelScale),
                 settings.taaEnabled,
-                settings.computeFlowEnabled));
+                settings.computeFlowEnabled,
+                SpatialDisplayBridge.zipDepthShortLabel(settings.zipDepthMode),
+                settings.zipDepthStrengthPct));
         if (this.streamWidth > 0 && this.streamHeight > 0 && this.surfaceView != null) {
             final int[] dims = CaptureProtocolHelper.computeSurfaceDimensions(
                     this.streamWidth,
@@ -543,7 +589,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         row1.addView(updateBtn);
 
         Button hideBtn = makeButton("Hide Menu", "#475569");
-        hideBtn.setOnClickListener(v -> hudBar.setVisibility(View.GONE));
+        hideBtn.setOnClickListener(v -> {
+            hudBar.setVisibility(View.GONE);
+            syncMenuOverlayOpen();
+        });
         hoverHints.attach(hideBtn,
                 "Hide Menu: Hide this top menu bar (tap anywhere on the video to bring it back).");
         row1.addView(hideBtn);
@@ -616,6 +665,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         hoverHints.attach(lookBtn,
                 "Look: Cycle color presets \u2014 Normal, Vivid (punchy contrast), or Night (brighter dark areas).");
         row2.addView(lookBtn);
+
+        final SpatialDisplayBridge.DisplaySettings initDisplay = SpatialDisplayBridge.load(this);
+        zipDepthBtn = makeButton(
+                "3D: " + SpatialDisplayBridge.zipDepthShortLabel(initDisplay.zipDepthMode),
+                initDisplay.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF ? "#0284C7" : "#1E293B");
+        zipDepthBtn.setOnClickListener(v -> {
+            final SpatialDisplayBridge.DisplaySettings cur = SpatialDisplayBridge.getSettings();
+            cur.zipDepthMode = (cur.zipDepthMode + 1) % SpatialDisplayBridge.ZIP_DEPTH_MODE_COUNT;
+            SpatialDisplayBridge.applyFromUi(this, cur);
+            setStatus("ZipDepth 3D: " + SpatialDisplayBridge.zipDepthModeLabel(cur.zipDepthMode)
+                    + (cur.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                            ? " (hide menu to view in 3D)" : ""));
+        });
+        hoverHints.attach(zipDepthBtn,
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off, GTA Auto, Driving, On-Foot, or Standard). Hide menu to view in 3D.");
+        row2.addView(zipDepthBtn);
 
         captureHzBtn = makeButton(captureRefreshHz + " Hz", "#1E293B");
         captureHzBtn.setOnClickListener(v -> {
@@ -792,7 +857,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 this,
                 this::onDisplayControlsUserInteraction,
                 () -> {
-                    if (displayControls != null) displayControls.setVisibility(View.GONE);
+                    if (displayControls != null) {
+                        displayControls.setVisibility(View.GONE);
+                        syncMenuOverlayOpen();
+                    }
                 });
         displayControls.setVisibility(View.GONE);
         root.addView(displayControls, new FrameLayout.LayoutParams(
@@ -801,6 +869,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         jimmyVoice = JimmyVoiceModule.attach(this, root, surfaceView);
 
+        SpatialDisplayBridge.registerShowHudSink(() -> {
+            if (hudBar != null) {
+                hudBar.setVisibility(View.VISIBLE);
+                syncMenuOverlayOpen();
+                notifyMenuOpenedOrInteracted();
+            }
+        });
+        syncMenuOverlayOpen();
         SpatialDisplayBridge.registerStopStreamSink(this::stopAllStreamsCleanly);
         SpatialDisplayBridge.registerGamepadSink(new SpatialDisplayBridge.GamepadSink() {
             @Override
@@ -1110,6 +1186,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         final boolean show = hudBar.getVisibility() != View.VISIBLE;
         hudBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        syncMenuOverlayOpen();
         if (show) {
             notifyMenuOpenedOrInteracted();
         }
@@ -1119,6 +1196,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (displayControls == null) return;
         final boolean show = displayControls.getVisibility() != View.VISIBLE;
         displayControls.setVisibility(show ? View.VISIBLE : View.GONE);
+        syncMenuOverlayOpen();
         if (show) {
             displayControls.bringToFront();
             notifyMenuOpenedOrInteracted();
@@ -1220,6 +1298,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         persistTransportMode();
         updatePlatformUi();
         hudBar.setVisibility(View.GONE);
+        syncMenuOverlayOpen();
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         surfaceView.setVisibility(View.VISIBLE);
         if (psRemote != null) psRemote.show();
     }
@@ -1242,6 +1322,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updatePlatformUi();
         modeBtn.setText("Mode: Xbox Direct \u25BE");
         hudBar.setVisibility(View.GONE);
+        syncMenuOverlayOpen();
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         surfaceView.setVisibility(View.GONE);
         direct.show();
     }
@@ -1274,6 +1356,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             enhanceBtn.setText("Enhance: " + CaptureProtocolHelper.simpleCaptureEnhanceLabel(captureEnhanceMode));
         }
         if (lookBtn != null) lookBtn.setVisibility(capVis);
+        if (zipDepthBtn != null) zipDepthBtn.setVisibility(View.VISIBLE);
         if (captureHzBtn != null) captureHzBtn.setVisibility(capVis);
         if (wakeBtn != null && !usbCap) wakeBtn.setText(lanCap ? "Update Box" : "Wake PC");
         if (startBtn != null && !streaming.get() && !isUsbCaptureRunning()) {
@@ -1294,6 +1377,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHudForMode();
         surfaceView.setVisibility(View.VISIBLE);
         hudBar.setVisibility(View.VISIBLE);
+        syncMenuOverlayOpen();
         setStatus("PC mode: press Start Stream");
     }
 
@@ -1327,6 +1411,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHudForMode();
         surfaceView.setVisibility(View.VISIBLE);
         hudBar.setVisibility(View.VISIBLE);
+        syncMenuOverlayOpen();
         if (captureUsbMode) {
             setStatus(consolePlatform == ConsolePlatform.PLAYSTATION
                     ? "PlayStation Capture (USB): plug PS5/PS4 capture card into Quest USB-C, then tap Start USB."
@@ -1357,6 +1442,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         updateHudForMode();
         surfaceView.setVisibility(View.VISIBLE);
         hudBar.setVisibility(View.VISIBLE);
+        syncMenuOverlayOpen();
         setStatus("PC mode: press Start Stream");
     }
 
@@ -1478,6 +1564,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     surfaceView.getHolder().setFixedSize(outW, outH);
                     adjustSurfaceAspect(width, height);
                     applySurfaceFrameRate(effectiveSurfaceFrameRate(fps));
+                    SpatialDisplayBridge.setStreamStereoCapable(true);
                 });
                 setStatus(String.format("USB %dx%d @ %d fps (%s -> %dx%d)",
                         width, height, fps, ENHANCE_LABELS[captureEnhanceMode], outW, outH));
@@ -1488,6 +1575,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (!firstFrameRendered) {
                     firstFrameRendered = true;
                     Log.i(TAG, String.format("First USB capture frame rendered (%dx%d)", streamWidth, streamHeight));
+                    uiHandler.post(MainActivity.this::scheduleStereoHudAutoHide);
                 }
                 statFrames++;
                 statRendered++;
@@ -1683,6 +1771,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     private void disconnect() {
         streaming.set(false);
+        uiHandler.removeCallbacks(autoHideHudForStereoRunnable);
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         UsbCaptureController uc = usbCapture;
         usbCapture = null;
         if (uc != null) {
@@ -2099,7 +2189,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try {
             Surface decodeSurf = surf;
             final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
-            final int[] dims = captureMode
+            final boolean useCaptureGl = captureMode || ds.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+            final int[] dims = useCaptureGl
                     ? CaptureProtocolHelper.computeSurfaceDimensions(
                             width,
                             height,
@@ -2109,10 +2200,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             final int outW = dims[0];
             final int outH = dims[1];
 
-            if (captureMode) {
+            if (useCaptureGl) {
                 clearDuplicateFlags();
+                final int glEnhanceMode = captureMode ? captureEnhanceMode : CaptureGlRenderer.MODE_OFF;
                 CaptureGlRenderer gl = new CaptureGlRenderer(
-                        this, surf, width, height, captureEnhanceMode, captureLookMode,
+                        this, surf, width, height, glEnhanceMode, captureLookMode,
                         false, false,
                         generated -> {
                             statRendered++;
@@ -2127,6 +2219,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 }
                 captureGl = gl;
                 decodeSurf = glSurf;
+                SpatialDisplayBridge.setStreamStereoCapable(true);
+            } else {
+                SpatialDisplayBridge.setStreamStereoCapable(false);
             }
 
             final CaptureProtocolHelper.PreparedCsd prep = CaptureProtocolHelper.prepareDecoderCsd(codecId, spsPps);
@@ -2330,6 +2425,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     if (!firstFrameRendered) {
                         firstFrameRendered = true;
                         Log.i(TAG, String.format("First video frame rendered (%dx%d)", streamWidth, streamHeight));
+                        uiHandler.post(MainActivity.this::scheduleStereoHudAutoHide);
                     }
                     final long presentedPtsUs = info.presentationTimeUs;
                     final CaptureGlRenderer gl = captureGl;
@@ -2351,6 +2447,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void releaseCodec() {
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         MediaCodec mc;
         synchronized (codecLock) {
             mc = codec;
@@ -3095,6 +3192,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(autoHideOnControllerRunnable);
+        uiHandler.removeCallbacks(autoHideHudForStereoRunnable);
+        SpatialDisplayBridge.registerShowHudSink(null);
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         SpatialDisplayBridge.removeControllerVisibilityListener(controllerVisibilityListener);
         SpatialDisplayBridge.removeUiListener(spatialUiListener);
         SpatialDisplayBridge.registerStopStreamSink(null);

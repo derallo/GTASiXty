@@ -66,7 +66,10 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
 
     private Button backdropBtn;
     private Button handsBtn;
+    private Button zipDepthBtn;
     private CheckBox autoHideCheck;
+    private TextView depthStrengthLabel;
+    private SeekBar depthStrengthBar;
     private Button advancedToggleBtn;
     private LinearLayout advancedRow;
     private Button panelScaleBtn;
@@ -191,6 +194,14 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
         hoverHints.attach(handsBtn,
                 "GTA Hands: Render GTA V hands & auto-spawn a 3D Xbox controller when holding your real pad with hand tracking on.");
         envRow.addView(handsBtn);
+
+        zipDepthBtn = makeButton("3D: Off", "#0284C7", v -> {
+            notifyInteraction();
+            applyChange(s -> s.zipDepthMode = (s.zipDepthMode + 1) % SpatialDisplayBridge.ZIP_DEPTH_MODE_COUNT);
+        });
+        hoverHints.attach(zipDepthBtn,
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA Auto / GTA Driving / GTA On-Foot / Standard) with ego-car, ego-player, and forward-motion parallax enhancement.");
+        envRow.addView(zipDepthBtn);
 
         autoHideCheck = new CheckBox(getContext());
         autoHideCheck.setText("Auto-hide menu w/ controller");
@@ -367,6 +378,42 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
         presetsContainer.addView(presetsBtns);
         row3.addView(presetsContainer);
         card.addView(row3);
+
+        // Row 4: ZipDepth 3D Depth Strength slider
+        final LinearLayout row4 = makePairRow();
+        final SliderRefs strengthRefs = createSliderBlock(
+                "3D Depth Strength: 50%",
+                90,
+                "#06B6D4",
+                progress -> applyChange(s -> s.zipDepthStrengthPct = SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT + progress),
+                () -> stepDepthStrength(-10),
+                () -> stepDepthStrength(10));
+        depthStrengthLabel = strengthRefs.label;
+        depthStrengthBar = strengthRefs.bar;
+        depthStrengthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser || updatingUi) return;
+                notifyInteraction();
+                applyChange(s -> s.zipDepthStrengthPct = SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT + progress);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                notifyInteraction();
+                SpatialDisplayBridge.setStereoSliderPreview(true);
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                notifyInteraction();
+                SpatialDisplayBridge.setStereoSliderPreview(false);
+            }
+        });
+        hoverHints.attachSubtree(strengthRefs.container,
+                "3D Depth Strength: Adjust stereoscopic pop-out and depth separation (10% - 100%) while keeping GTA HUD pinned to the screen plane.");
+        row4.addView(strengthRefs.container);
+        card.addView(row4);
 
         // 4. Collapsible Advanced Graphics section
         final LinearLayout advHeader = new LinearLayout(getContext());
@@ -569,6 +616,10 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
         applyChange(s -> s.heightOffsetM = Math.round((s.heightOffsetM + deltaM) * 20f) / 20f);
     }
 
+    private void stepDepthStrength(int deltaPct) {
+        applyChange(s -> s.zipDepthStrengthPct += deltaPct);
+    }
+
     private void applyChange(SettingsUpdater updater) {
         final SpatialDisplayBridge.DisplaySettings s = SpatialDisplayBridge.getSettings();
         updater.update(s);
@@ -657,6 +708,20 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
             if (handsBtn != null) {
                 handsBtn.setText("GTA Hands: " + (s.gtaHandsEnabled ? "On" : "Off"));
                 handsBtn.setBackgroundColor(Color.parseColor(s.gtaHandsEnabled ? "#7C3AED" : "#334155"));
+            }
+            if (zipDepthBtn != null) {
+                final boolean on = s.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+                zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthModeLabel(s.zipDepthMode));
+                zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#334155"));
+            }
+            if (depthStrengthBar != null) {
+                final int prog = s.zipDepthStrengthPct - SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT;
+                depthStrengthBar.setProgress(Math.max(0, Math.min(90, prog)));
+                depthStrengthBar.setEnabled(s.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF);
+            }
+            if (depthStrengthLabel != null) {
+                depthStrengthLabel.setText(String.format(Locale.US, "3D Depth Strength: %d%%", s.zipDepthStrengthPct));
+                depthStrengthLabel.setAlpha(s.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF ? 1.0f : 0.48f);
             }
             if (autoHideCheck != null && autoHideCheck.isChecked() != s.autoHideMenuOnController) {
                 autoHideCheck.setChecked(s.autoHideMenuOnController);

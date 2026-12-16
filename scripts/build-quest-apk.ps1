@@ -67,6 +67,14 @@ if (Test-Path -LiteralPath $PsChiakiScript) {
     }
 }
 
+$ZipDepthOnnx = Join-Path $AppDir "src\main\assets\models\zipdepth_base_npu_320x192.onnx"
+if (-not (Test-Path -LiteralPath $ZipDepthOnnx)) {
+    Write-Host "[Quest APK] Exporting ZipDepth NPU ONNX model (320x192)..."
+    $ExportScript = Join-Path $PSScriptRoot "export_zipdepth_onnx.py"
+    & python $ExportScript
+    if ($LASTEXITCODE -ne 0) { throw "export_zipdepth_onnx.py failed with exit code $LASTEXITCODE" }
+}
+
 $Task = if ($Configuration -eq "Release") { "assembleRelease" } else { "assembleDebug" }
 $OutBuild = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $OutBuild | Out-Null

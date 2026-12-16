@@ -21,6 +21,7 @@ import com.meta.spatial.core.PerformanceLevel
 import com.meta.spatial.core.Pose
 import com.meta.spatial.core.Quaternion
 import com.meta.spatial.core.Query
+import com.meta.spatial.core.SpatialContext
 import com.meta.spatial.core.SpatialFeature
 import com.meta.spatial.core.Vector2
 import com.meta.spatial.core.Vector3
@@ -45,8 +46,10 @@ import com.meta.spatial.runtime.PanelSceneObject
 import com.meta.spatial.runtime.PanelShapeLayerBlendType
 import com.meta.spatial.runtime.PointerEvent
 import com.meta.spatial.runtime.PointerEventType
+import com.meta.spatial.runtime.Scene
 import com.meta.spatial.runtime.SceneObject
 import com.meta.spatial.runtime.SemanticType
+import com.meta.spatial.runtime.StereoMode
 import com.meta.spatial.toolkit.ActivityPanelRegistration
 import com.meta.spatial.toolkit.AppSystemActivity
 import com.meta.spatial.toolkit.AvatarSystem
@@ -114,10 +117,15 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         private const val JIMMYS_ROOM_EYE_HEIGHT_M = 1.56f
         private const val JIMMYS_ROOM_TV_WIDTH_M = 2.100f
         private val JIMMYS_ROOM_TV_LOCAL_POS = Vector3(0f, 1.750f, 2.420f)
+        private const val STEREO_OVERLAY_FORWARD_OFFSET_M = 0.002f
+        private const val STEREO_PANEL_PX_W = 3840
+        private const val STEREO_PANEL_PX_H = 1080
+        private const val STEREO_PANEL_DPI = 256
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var panelEntity: Entity? = null
+    private var stereoVideoEntity: Entity? = null
     private var jimmysRoomEntity: Entity? = null
     private var roomOrigin = Vector3(0f, 0f, 0f)
     private var grabHandleEntity: Entity? = null
@@ -206,6 +214,23 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             if (intent.hasExtra("autoHideMenu")) {
                 updated.autoHideMenuOnController = intent.getBooleanExtra("autoHideMenu", updated.autoHideMenuOnController)
             }
+            if (intent.hasExtra("zipDepth")) {
+                val str = intent.getStringExtra("zipDepth")
+                if (str != null) {
+                    updated.zipDepthMode = when (str.lowercase()) {
+                        "auto", "gta_auto", "gtaauto" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_AUTO
+                        "driving", "gta_driving", "car" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_DRIVING
+                        "onfoot", "on_foot", "foot", "player" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_ON_FOOT
+                        "pure", "standard" -> SpatialDisplayBridge.ZIP_DEPTH_PURE
+                        else -> SpatialDisplayBridge.ZIP_DEPTH_OFF
+                    }
+                } else {
+                    updated.zipDepthMode = intent.getIntExtra("zipDepth", updated.zipDepthMode)
+                }
+            }
+            if (intent.hasExtra("depthStrength")) {
+                updated.zipDepthStrengthPct = intent.getIntExtra("depthStrength", updated.zipDepthStrengthPct)
+            }
             SpatialDisplayBridge.applyFromUi(this@SpatialMainActivity, updated)
             if (intent.getBooleanExtra("recenter", false)) {
                 SpatialDisplayBridge.requestRecenter()
@@ -232,6 +257,22 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
                     }
                 }
             ),
+            object : PanelRegistration(R.id.stereo_video_panel) {
+                override fun panelCreator(
+                    scene: Scene,
+                    spatialContext: SpatialContext
+                ): (Entity) -> PanelSceneObject {
+                    return { entity ->
+                        val s = SpatialDisplayBridge.getSettings()
+                        val w = if (s.backdropMode == SpatialDisplayBridge.BACKDROP_JIMMYS_ROOM) JIMMYS_ROOM_TV_WIDTH_M else s.widthMeters
+                        val c = if (s.backdropMode == SpatialDisplayBridge.BACKDROP_JIMMYS_ROOM) 0 else s.curvePct
+                        val pso = PanelSceneObject(scene, entity, buildStereoPanelConfigOptions(w, c))
+                        pso.layer?.setZIndex(2)
+                        SpatialDisplayBridge.setStereoVideoSurface(pso.surface)
+                        pso
+                    }
+                }
+            },
             JimmySpatialPanel.createRegistration()
         ).also {
             val inRoom = initial.backdropMode == SpatialDisplayBridge.BACKDROP_JIMMYS_ROOM
@@ -339,6 +380,25 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         panelEntity = ent
         syncHandleComponentsForCurvature(ent, appliedCurvePct > 0)
 
+        val stereoPose = composeStereoPanelPose(
+            anchorCenter,
+            anchorYaw,
+            if (startInRoom) 0f else currentSettings.tiltDeg,
+            if (startInRoom) 0f else currentSettings.heightOffsetM,
+            appliedRadiusMeters
+        )
+        val stereoEnt = Entity.createPanelEntity(
+            R.id.stereo_video_panel,
+            Transform(stereoPose),
+            Hittable(MeshCollision.NoCollision),
+            Visible(SpatialDisplayBridge.isStereoLayerVisible())
+        )
+        stereoVideoEntity = stereoEnt
+        getPanelSceneObject(stereoEnt)?.let { spso ->
+            spso.layer?.setZIndex(2)
+            SpatialDisplayBridge.setStereoVideoSurface(spso.surface)
+        }
+
         val handlePose = computeGrabHandlePose()
         val handleEnt = Entity.create(
             listOf(
@@ -401,6 +461,14 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
     override fun onSceneTick() {
         super.onSceneTick()
         val ent = panelEntity ?: return
+        if (SpatialDisplayBridge.getStereoVideoSurface() == null) {
+            stereoVideoEntity?.let { sEnt ->
+                getPanelSceneObject(sEnt)?.let { spso ->
+                    spso.layer?.setZIndex(2)
+                    SpatialDisplayBridge.setStereoVideoSurface(spso.surface)
+                }
+            }
+        }
         val now = SystemClock.uptimeMillis()
         val dtSec = if (lastSceneTickMs > 0L) ((now - lastSceneTickMs) / 1000.0f).coerceIn(0.001f, 0.05f) else 0.011f
         lastSceneTickMs = now
@@ -675,6 +743,21 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         applyDisplayRefreshRate(hz)
     }
 
+    override fun onStereoLayerVisibilityChanged(visible: Boolean) {
+        if (!sceneReady) return
+        stereoVideoEntity?.let { sEnt ->
+            if (visible) {
+                if (isJimmysRoomActive()) {
+                    applyJimmysRoomPoses()
+                } else {
+                    panelEntity?.let { applyPanelPoseOnly(it) }
+                }
+            }
+            sEnt.setComponent(Visible(visible))
+        }
+        Log.i(TAG, "StereoMode.LeftRight panel visible=$visible")
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if ((event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
             GamepadVisualState.onKeyEvent(event)
@@ -701,6 +784,11 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             systemManager.tryFindSystem<IsdkSystem>()?.unregisterInteractableObserver(h)
         }
         handleObserverHandle = null
+        SpatialDisplayBridge.setStereoVideoSurface(null)
+        try {
+            stereoVideoEntity?.destroy()
+        } catch (_: Throwable) {}
+        stereoVideoEntity = null
         jimmyPanel?.destroy()
         jimmyPanel = null
         SpatialDisplayBridge.setSpatialListener(null)
@@ -737,6 +825,37 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             layoutWidthInPx = pxW
             layoutHeightInPx = pxH
             layoutDpi = dpi
+            alphaMode = AlphaMode.OPAQUE
+            mips = 1 // Keep strictly = 1 for zero-copy AndroidSurfaceSwapchain!
+            enableLayer = true
+            forceSceneTexture = false
+        }
+    }
+
+    private fun buildStereoPanelConfigOptions(widthM: Float, curvePct: Int): PanelConfigOptions {
+        val heightM = widthM / SpatialDisplayBridge.ASPECT_RATIO
+        val shape: UIPanelShapeOptions = if (curvePct <= 0) {
+            QuadShapeOptions(widthM, heightM)
+        } else {
+            val radius = SpatialDisplayBridge.cylinderRadiusMeters(widthM, curvePct)
+            CylinderShapeOptions(radius, widthM, heightM)
+        }
+        val settings = UIPanelSettings(
+            shape = shape,
+            display = DpDisplayOptions(1920f, 1080f, STEREO_PANEL_DPI),
+            rendering = UIPanelRenderOptions(
+                PanelRenderMode.Layer(
+                    layerBlendType = PanelShapeLayerBlendType.OPAQUE,
+                    enableLayerFeatheredEdge = false,
+                    filters = LayerFilters.HIGHEST_QUALITY
+                )
+            )
+        )
+        return settings.toPanelConfigOptions().apply {
+            layoutWidthInPx = STEREO_PANEL_PX_W
+            layoutHeightInPx = STEREO_PANEL_PX_H
+            layoutDpi = STEREO_PANEL_DPI
+            stereoMode = StereoMode.LeftRight
             alphaMode = AlphaMode.OPAQUE
             mips = 1 // Keep strictly = 1 for zero-copy AndroidSurfaceSwapchain!
             enableLayer = true
@@ -802,6 +921,13 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             pso.clearCrop()
             pso.updateIsdkComponentProperties(ent)
             syncHandleComponentsForCurvature(ent, curvePct > 0)
+            stereoVideoEntity?.let { sEnt ->
+                getPanelSceneObject(sEnt)?.let { spso ->
+                    spso.reshape(buildStereoPanelConfigOptions(widthM, curvePct))
+                    spso.clearCrop()
+                    spso.layer?.setZIndex(2)
+                }
+            }
             if (inRoom) {
                 applyJimmysRoomPoses()
             } else {
@@ -1025,6 +1151,8 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
                 }
             }
         }
+        val tvFwd = Pose(Vector3(0f, 0f, 0f), anchorYaw).forward()
+        stereoVideoEntity?.setComponent(Transform(Pose(tvWorldPos - tvFwd * STEREO_OVERLAY_FORWARD_OFFSET_M, anchorYaw)))
         grabHandleEntity?.setComponent(Visible(false))
         grabHandleVisualEntity?.setComponent(Visible(false))
         jimmyPanel?.updatePoseJimmysRoom(
@@ -1327,6 +1455,18 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         return Pose(entityPos, rot)
     }
 
+    private fun composeStereoPanelPose(
+        center: Vector3,
+        yawOnly: Quaternion,
+        tiltDeg: Float,
+        heightOffsetM: Float,
+        radiusMeters: Float
+    ): Pose {
+        val base = composePanelPose(center, yawOnly, tiltDeg, heightOffsetM, radiusMeters)
+        val fwd = Pose(Vector3(0f, 0f, 0f), base.q).forward()
+        return Pose(base.t - fwd * STEREO_OVERLAY_FORWARD_OFFSET_M, base.q)
+    }
+
     private fun computeGrabHandlePose(): Pose {
         val visualCenter = Vector3(
             anchorCenter.x,
@@ -1382,6 +1522,17 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         lastWrittenPose = pose
         ent.setComponent(Transform(pose))
         if (!isJimmysRoomActive()) {
+            stereoVideoEntity?.setComponent(
+                Transform(
+                    composeStereoPanelPose(
+                        anchorCenter,
+                        anchorYaw,
+                        currentSettings.tiltDeg,
+                        currentSettings.heightOffsetM,
+                        appliedRadiusMeters
+                    )
+                )
+            )
             updateJimmyFloatingPose()
         }
     }

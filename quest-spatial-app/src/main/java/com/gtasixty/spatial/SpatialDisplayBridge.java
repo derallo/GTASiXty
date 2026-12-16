@@ -53,6 +53,17 @@ public final class SpatialDisplayBridge {
     static final int MAX_CURVE_PCT = 100;
     static final int DEFAULT_CURVE_PCT = 0;
 
+    static final int ZIP_DEPTH_OFF = 0;
+    static final int ZIP_DEPTH_GTA_AUTO = 1;
+    static final int ZIP_DEPTH_GTA_DRIVING = 2;
+    static final int ZIP_DEPTH_GTA_ON_FOOT = 3;
+    static final int ZIP_DEPTH_PURE = 4;
+    static final int ZIP_DEPTH_MODE_COUNT = 5;
+
+    static final int MIN_DEPTH_STRENGTH_PCT = 10;
+    static final int MAX_DEPTH_STRENGTH_PCT = 100;
+    static final int DEFAULT_DEPTH_STRENGTH_PCT = 50;
+
     static final int DEFAULT_BACKDROP = BACKDROP_PASSTHROUGH;
 
     private static final String PREFS_NAME = "gta60_spatial";
@@ -69,6 +80,8 @@ public final class SpatialDisplayBridge {
     private static final String KEY_GTA_HANDS_CTRL_UP = "spatialGtaHandsCtrlUpM";
     private static final String KEY_GTA_HANDS_CTRL_BACK = "spatialGtaHandsCtrlBackM";
     private static final String KEY_AUTO_HIDE_MENU_ON_CTRL = "spatialAutoHideMenuOnCtrl";
+    private static final String KEY_ZIP_DEPTH_MODE = "spatialZipDepthMode";
+    private static final String KEY_ZIP_DEPTH_STRENGTH = "spatialZipDepthStrengthPct";
 
     static int panelPxW(int panelScale) {
         return CaptureProtocolHelper.panelPxW(panelScale);
@@ -115,6 +128,10 @@ public final class SpatialDisplayBridge {
         /** Fine-tune nudge for the virtual controller, in controller-local metres. */
         public float gtaHandsCtrlUpM;
         public float gtaHandsCtrlBackM;
+        /** ZipDepth monocular-to-stereoscopic 3D mode (Off / GTA Auto / Driving / On-Foot / Standard). */
+        public int zipDepthMode;
+        /** Stereo depth pop/convergence strength percentage (10..100). */
+        public int zipDepthStrengthPct;
 
         DisplaySettings() {
             this.curvePct = DEFAULT_CURVE_PCT;
@@ -130,6 +147,8 @@ public final class SpatialDisplayBridge {
             this.autoHideMenuOnController = true;
             this.gtaHandsCtrlUpM = 0.0f;
             this.gtaHandsCtrlBackM = 0.0f;
+            this.zipDepthMode = ZIP_DEPTH_OFF;
+            this.zipDepthStrengthPct = DEFAULT_DEPTH_STRENGTH_PCT;
         }
 
         DisplaySettings(DisplaySettings other) {
@@ -146,6 +165,8 @@ public final class SpatialDisplayBridge {
             this.autoHideMenuOnController = other.autoHideMenuOnController;
             this.gtaHandsCtrlUpM = other.gtaHandsCtrlUpM;
             this.gtaHandsCtrlBackM = other.gtaHandsCtrlBackM;
+            this.zipDepthMode = other.zipDepthMode;
+            this.zipDepthStrengthPct = other.zipDepthStrengthPct;
             clamp();
         }
 
@@ -163,6 +184,10 @@ public final class SpatialDisplayBridge {
             }
             gtaHandsCtrlUpM = Math.max(-0.10f, Math.min(0.10f, gtaHandsCtrlUpM));
             gtaHandsCtrlBackM = Math.max(-0.10f, Math.min(0.10f, gtaHandsCtrlBackM));
+            if (zipDepthMode < ZIP_DEPTH_OFF || zipDepthMode >= ZIP_DEPTH_MODE_COUNT) {
+                zipDepthMode = ZIP_DEPTH_OFF;
+            }
+            zipDepthStrengthPct = Math.max(MIN_DEPTH_STRENGTH_PCT, Math.min(MAX_DEPTH_STRENGTH_PCT, zipDepthStrengthPct));
         }
 
         float heightMeters() {
@@ -189,10 +214,45 @@ public final class SpatialDisplayBridge {
         }
     }
 
+    static String zipDepthModeLabel(int mode) {
+        switch (mode) {
+            case ZIP_DEPTH_GTA_AUTO:
+                return "GTA Auto";
+            case ZIP_DEPTH_GTA_DRIVING:
+                return "GTA Driving";
+            case ZIP_DEPTH_GTA_ON_FOOT:
+                return "GTA On-Foot";
+            case ZIP_DEPTH_PURE:
+                return "Standard";
+            default:
+                return "Off";
+        }
+    }
+
+    static String zipDepthShortLabel(int mode) {
+        switch (mode) {
+            case ZIP_DEPTH_GTA_AUTO:
+                return "GTA Auto";
+            case ZIP_DEPTH_GTA_DRIVING:
+                return "Driving";
+            case ZIP_DEPTH_GTA_ON_FOOT:
+                return "On-Foot";
+            case ZIP_DEPTH_PURE:
+                return "Pure";
+            default:
+                return "Off";
+        }
+    }
+
     public interface SpatialListener {
         void onDisplaySettingsChanged(DisplaySettings settings);
         void onRecenterRequested();
         void onRefreshRateRequested(int hz);
+        default void onStereoLayerVisibilityChanged(boolean visible) {}
+    }
+
+    public interface FrameSnapshotProvider {
+        byte[] captureJpeg(int outW, int outH, int quality);
     }
 
     public interface UiListener {
@@ -222,6 +282,13 @@ public final class SpatialDisplayBridge {
     private static WeakReference<SpatialListener> spatialRef = new WeakReference<>(null);
     private static WeakReference<GamepadSink> gamepadRef = new WeakReference<>(null);
     private static WeakReference<Runnable> stopStreamRef = new WeakReference<>(null);
+    private static WeakReference<Runnable> showHudRef = new WeakReference<>(null);
+    private static WeakReference<FrameSnapshotProvider> snapshotProviderRef = new WeakReference<>(null);
+    private static volatile android.view.Surface stereoVideoSurface = null;
+    private static volatile boolean streamStereoCapable = false;
+    private static volatile boolean menuOverlayOpen = true;
+    private static volatile boolean stereoSliderPreview = false;
+    private static volatile boolean stereoLayerVisible = false;
 
     private SpatialDisplayBridge() {}
 
@@ -242,6 +309,8 @@ public final class SpatialDisplayBridge {
                 CURRENT.autoHideMenuOnController = prefs.getBoolean(KEY_AUTO_HIDE_MENU_ON_CTRL, true);
                 CURRENT.gtaHandsCtrlUpM = prefs.getFloat(KEY_GTA_HANDS_CTRL_UP, 0.0f);
                 CURRENT.gtaHandsCtrlBackM = prefs.getFloat(KEY_GTA_HANDS_CTRL_BACK, 0.0f);
+                CURRENT.zipDepthMode = prefs.getInt(KEY_ZIP_DEPTH_MODE, ZIP_DEPTH_OFF);
+                CURRENT.zipDepthStrengthPct = prefs.getInt(KEY_ZIP_DEPTH_STRENGTH, DEFAULT_DEPTH_STRENGTH_PCT);
                 CURRENT.clamp();
                 loaded = true;
             }
@@ -273,8 +342,11 @@ public final class SpatialDisplayBridge {
             CURRENT.autoHideMenuOnController = copy.autoHideMenuOnController;
             CURRENT.gtaHandsCtrlUpM = copy.gtaHandsCtrlUpM;
             CURRENT.gtaHandsCtrlBackM = copy.gtaHandsCtrlBackM;
+            CURRENT.zipDepthMode = copy.zipDepthMode;
+            CURRENT.zipDepthStrengthPct = copy.zipDepthStrengthPct;
         }
         save(context, copy);
+        recomputeStereoLayerVisible();
         notifySpatial(copy);
         notifyUi(copy);
     }
@@ -307,6 +379,8 @@ public final class SpatialDisplayBridge {
                 .putBoolean(KEY_AUTO_HIDE_MENU_ON_CTRL, s.autoHideMenuOnController)
                 .putFloat(KEY_GTA_HANDS_CTRL_UP, s.gtaHandsCtrlUpM)
                 .putFloat(KEY_GTA_HANDS_CTRL_BACK, s.gtaHandsCtrlBackM)
+                .putInt(KEY_ZIP_DEPTH_MODE, s.zipDepthMode)
+                .putInt(KEY_ZIP_DEPTH_STRENGTH, s.zipDepthStrengthPct)
                 .apply();
     }
 
@@ -315,9 +389,11 @@ public final class SpatialDisplayBridge {
         if (listener != null) {
             final DisplaySettings snap = getSettings();
             final int hz = requestedRefreshHz;
+            final boolean stereoVis = stereoLayerVisible;
             MAIN.post(() -> {
                 listener.onRefreshRateRequested(hz);
                 listener.onDisplaySettingsChanged(snap);
+                listener.onStereoLayerVisibilityChanged(stereoVis);
             });
         }
     }
@@ -405,6 +481,73 @@ public final class SpatialDisplayBridge {
         final Runnable sink = stopStreamRef.get();
         if (sink != null) {
             MAIN.post(sink);
+        }
+    }
+
+    static void registerShowHudSink(Runnable sink) {
+        showHudRef = new WeakReference<>(sink);
+    }
+
+    static void requestShowHud() {
+        final Runnable sink = showHudRef.get();
+        if (sink != null) {
+            MAIN.post(sink);
+        }
+    }
+
+    static void registerFrameSnapshotProvider(FrameSnapshotProvider provider) {
+        snapshotProviderRef = new WeakReference<>(provider);
+    }
+
+    public static byte[] captureActiveRendererJpeg(int outW, int outH, int quality) {
+        final FrameSnapshotProvider provider = snapshotProviderRef.get();
+        return provider != null ? provider.captureJpeg(outW, outH, quality) : null;
+    }
+
+    static void setStereoVideoSurface(android.view.Surface surface) {
+        stereoVideoSurface = surface;
+        recomputeStereoLayerVisible();
+    }
+
+    static android.view.Surface getStereoVideoSurface() {
+        return stereoVideoSurface;
+    }
+
+    static void setStreamStereoCapable(boolean capable) {
+        streamStereoCapable = capable;
+        recomputeStereoLayerVisible();
+    }
+
+    static void setMenuOverlayOpen(boolean open) {
+        menuOverlayOpen = open;
+        recomputeStereoLayerVisible();
+    }
+
+    static void setStereoSliderPreview(boolean preview) {
+        stereoSliderPreview = preview;
+        recomputeStereoLayerVisible();
+    }
+
+    public static boolean isStereoLayerVisible() {
+        return stereoLayerVisible;
+    }
+
+    private static void recomputeStereoLayerVisible() {
+        final int mode;
+        synchronized (LOCK) {
+            mode = CURRENT.zipDepthMode;
+        }
+        final android.view.Surface surf = stereoVideoSurface;
+        final boolean surfValid = surf != null && surf.isValid();
+        final boolean next = streamStereoCapable
+                && surfValid
+                && mode != ZIP_DEPTH_OFF
+                && (!menuOverlayOpen || stereoSliderPreview);
+        if (stereoLayerVisible == next) return;
+        stereoLayerVisible = next;
+        final SpatialListener s = spatialRef.get();
+        if (s != null) {
+            MAIN.post(() -> s.onStereoLayerVisibilityChanged(next));
         }
     }
 
