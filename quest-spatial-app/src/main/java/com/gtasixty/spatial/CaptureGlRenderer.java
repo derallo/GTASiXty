@@ -281,6 +281,7 @@ final class CaptureGlRenderer {
     private int uDFFoeAndMotion = -1;
     private int uDFGlobalMotion = -1;
     private int uDFHasHistory = -1;
+    private int uDFFreshDepth = -1;
 
     private int progStereoDibr = 0;
     private int uSDEnhancedTex = -1;
@@ -1084,6 +1085,7 @@ final class CaptureGlRenderer {
         uDFFoeAndMotion = GLES30.glGetUniformLocation(progDepthFuse, "uFoeAndMotion");
         uDFGlobalMotion = GLES30.glGetUniformLocation(progDepthFuse, "uGlobalMotion");
         uDFHasHistory = GLES30.glGetUniformLocation(progDepthFuse, "uHasHistory");
+        uDFFreshDepth = GLES30.glGetUniformLocation(progDepthFuse, "uFreshDepth");
 
         uSDEnhancedTex = GLES30.glGetUniformLocation(progStereoDibr, "uEnhancedTex");
         uSDDepthTex = GLES30.glGetUniformLocation(progStereoDibr, "uDepthTex");
@@ -1879,7 +1881,8 @@ final class CaptureGlRenderer {
 
         // 2. Upload newest normalized inverse-depth prediction if available.
         final ByteBuffer latestDepth = zipPredictor.pollLatestDepth(float16FlowSupported);
-        if (latestDepth != null) {
+        final boolean freshDepth = (latestDepth != null);
+        if (freshDepth) {
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1);
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texZipDepthRaw);
             GLES30.glTexSubImage2D(
@@ -1951,6 +1954,7 @@ final class CaptureGlRenderer {
                     globalMotion.getTx(), globalMotion.getTy(),
                     globalMotion.getSx(), globalMotion.getSy());
             GLES30.glUniform1f(uDFHasHistory, hasDepthHistory ? 1.0f : 0.0f);
+            GLES30.glUniform1f(uDFFreshDepth, freshDepth ? 1.0f : 0.0f);
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
             hasDepthHistory = true;
         }
@@ -1958,7 +1962,7 @@ final class CaptureGlRenderer {
 
     private void pollDepthInputPbo() {
         final int readIdx = 1 - depthPboWriteIdx;
-        if (!depthPboPending[readIdx]) return;
+        if (!depthPboPending[readIdx] || !zipPredictor.isReadyForFrame()) return;
         final long fence = depthPboFences[readIdx];
         if (fence != 0L) {
             final int waitRes = GLES30.glClientWaitSync(fence, 0, 0L);
@@ -1983,7 +1987,7 @@ final class CaptureGlRenderer {
     }
 
     private void enqueueDepthInputPbo(int colorTex) {
-        if (depthPboPending[depthPboWriteIdx]) return;
+        if (depthPboPending[0] || depthPboPending[1]) return;
         blitTextureToTarget(colorTex, fboDepthInput, GtaDepthEnhancer.MODEL_W, GtaDepthEnhancer.MODEL_H);
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, depthPboIds[depthPboWriteIdx]);
         GLES30.glReadPixels(
@@ -2018,8 +2022,8 @@ final class CaptureGlRenderer {
             boundStereoSurface = target;
             EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_WIDTH, stereoDim, 0);
             EGL14.eglQuerySurface(eglDisplay, eglStereoSurface, EGL14.EGL_HEIGHT, stereoDim, 1);
-            stereoSurfW = stereoDim[0] > 0 ? stereoDim[0] : 3840;
-            stereoSurfH = stereoDim[1] > 0 ? stereoDim[1] : 1080;
+            stereoSurfW = stereoDim[0] > 0 ? stereoDim[0] : 4480;
+            stereoSurfH = stereoDim[1] > 0 ? stereoDim[1] : 1440;
             Log.i(TAG, String.format(Locale.US, "Bound StereoMode.LeftRight EGLSurface (%dx%d)", stereoSurfW, stereoSurfH));
             return true;
         } catch (Throwable t) {
@@ -3273,6 +3277,7 @@ final class CaptureGlRenderer {
             + "uniform vec4 uFoeAndMotion;\n"
             + "uniform vec4 uGlobalMotion;\n"
             + "uniform float uHasHistory;\n"
+            + "uniform float uFreshDepth;\n"
             + "out vec4 fragColor;\n"
             + "const float MAX_UV = 0.20;\n"
             + "vec2 decodeFlow(vec2 r) { return (r - (128.0 / 255.0)) * 2.0 * MAX_UV; }\n"
@@ -3332,8 +3337,8 @@ final class CaptureGlRenderer {
             + "  d = mix(d, max(d, dMotion), 0.38 * motionGate);\n"
             + "  d = mix(d, max(d, carTargetDepth), clamp(carMask, 0.0, 0.78));\n"
             + "  d = mix(d, max(d, playerTargetDepth), clamp(playerMask, 0.0, 0.78));\n"
-            + "  float hud1 = smoothstep(0.255, 0.235, vUv.x) * smoothstep(0.295, 0.275, vUv.y);\n"
-            + "  float hud2 = smoothstep(0.755, 0.775, vUv.x) * smoothstep(0.765, 0.785, vUv.y);\n"
+            + "  float hud1 = smoothstep(0.215, 0.165, vUv.x) * smoothstep(0.255, 0.200, vUv.y);\n"
+            + "  float hud2 = smoothstep(0.765, 0.805, vUv.x) * smoothstep(0.790, 0.830, vUv.y) * mix(0.35, 1.0, smoothstep(0.008, 0.0015, flowMag));\n"
             + "  float hud3 = smoothstep(0.024, 0.015, abs(vUv.x - 0.5)) * smoothstep(0.036, 0.025, abs(vUv.y - 0.5));\n"
             + "  float hMask = clamp(max(hud1, max(hud2, hud3)), 0.0, 1.0);\n"
             + "  if (vUv.y > 0.04 && vUv.y < 0.16 && vUv.x > 0.26 && vUv.x < 0.74 && flowMag < 0.0025) {\n"
@@ -3350,17 +3355,31 @@ final class CaptureGlRenderer {
             + "  if (uHasHistory > 0.5) {\n"
             + "    vec2 prevUv = vUv + flow;\n"
             + "    if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {\n"
-            + "      float prevD = texture(uPrevDepthTex, prevUv).r;\n"
+            + "      float pSum = 0.0;\n"
+            + "      float pW = 0.0;\n"
+            + "      for (int py = -1; py <= 1; py++) {\n"
+            + "        for (int px = -1; px <= 1; px++) {\n"
+            + "          vec2 o = vec2(float(px), float(py)) * uLumaTexel * 2.0;\n"
+            + "          float pd = texture(uPrevDepthTex, clamp(prevUv + o, vec2(0.002), vec2(0.998))).r;\n"
+            + "          float nl = texture(uCurrLuma, clamp(vUv + o, vec2(0.002), vec2(0.998))).r;\n"
+            + "          float w = ((px == 0 && py == 0) ? 1.0 : 0.45) * exp(-abs(nl - cLuma) * 16.0);\n"
+            + "          pSum += pd * w;\n"
+            + "          pW += w;\n"
+            + "        }\n"
+            + "      }\n"
+            + "      float prevD = pSum / max(pW, 1e-4);\n"
             + "      float diff = abs(d - prevD);\n"
-            + "      float tW = clamp(0.68 * flowConf * smoothstep(0.32, 0.04, diff), 0.0, 0.68);\n"
+            + "      float tW = (uFreshDepth > 0.5)\n"
+            + "        ? clamp(0.45 * flowConf * smoothstep(0.32, 0.04, diff), 0.0, 0.45)\n"
+            + "        : clamp(0.86 * flowConf, 0.0, 0.86);\n"
             + "      d = mix(d, prevD, tW);\n"
             + "    }\n"
             + "  }\n"
             + "  fragColor = vec4(clamp(d, 0.0, 1.0), hMask, 0.0, 1.0);\n"
             + "}\n";
 
-    // Front-to-back 9-step stereo DIBR shader with disocclusion background fill, border comfort
-    // windowing, HUD convergence pinning, and FG sub-frame flow advection.
+    // Front-to-back continuous stereo DIBR shader with 4-tap Catmull-Rom horizontal sharp sampling,
+    // clean disocclusion background fill, 8% border comfort window, HUD lock, and FG flow advection.
     static final String FRAG_STEREO_DIBR = "#version 300 es\n"
             + "precision highp float;\n"
             + "in vec2 vUv;\n"
@@ -3378,20 +3397,43 @@ final class CaptureGlRenderer {
             + "vec2 sampleDepthHud(vec2 uv) {\n"
             + "  vec2 duv = uv;\n"
             + "  if (abs(uSubFrameFlowOff) > 1e-4) {\n"
-            + "    vec2 f = decodeFlow(texture(uFlowTex, uv).rg);\n"
-            + "    duv = clamp(uv + uSubFrameFlowOff * f, vec2(0.001), vec2(0.999));\n"
+            + "    vec4 f = texture(uFlowTex, uv);\n"
+            + "    duv = clamp(uv + uSubFrameFlowOff * decodeFlow(f.rg) * f.a, vec2(0.001), vec2(0.999));\n"
             + "  }\n"
             + "  return texture(uDepthTex, duv).rg;\n"
             + "}\n"
+            + "vec3 sampleSharpX(float u, float v) {\n"
+            + "  float dx = max(uTexelSize.x, 1.0 / 4096.0);\n"
+            + "  float x = u / dx - 0.5;\n"
+            + "  float xf = floor(x);\n"
+            + "  float f = x - xf;\n"
+            + "  float u1 = (xf + 0.5) * dx;\n"
+            + "  vec3 c0 = texture(uEnhancedTex, vec2(clamp(u1 - dx, 0.0005, 0.9995), v)).rgb;\n"
+            + "  vec3 c1 = texture(uEnhancedTex, vec2(clamp(u1, 0.0005, 0.9995), v)).rgb;\n"
+            + "  vec3 c2 = texture(uEnhancedTex, vec2(clamp(u1 + dx, 0.0005, 0.9995), v)).rgb;\n"
+            + "  vec3 c3 = texture(uEnhancedTex, vec2(clamp(u1 + 2.0 * dx, 0.0005, 0.9995), v)).rgb;\n"
+            + "  float f2 = f * f;\n"
+            + "  float f3 = f2 * f;\n"
+            + "  vec3 res = c0 * (-0.5 * f3 + f2 - 0.5 * f)\n"
+            + "           + c1 * ( 1.5 * f3 - 2.5 * f2 + 1.0)\n"
+            + "           + c2 * (-1.5 * f3 + 2.0 * f2 + 0.5 * f)\n"
+            + "           + c3 * ( 0.5 * f3 - 0.5 * f2);\n"
+            + "  return clamp(res, min(c1, c2), max(c1, c2));\n"
+            + "}\n"
             + "void main() {\n"
+            + "  if (uMaxDispUv <= 1e-5) {\n"
+            + "    fragColor = vec4(texture(uEnhancedTex, vUv).rgb, 1.0);\n"
+            + "    return;\n"
+            + "  }\n"
             + "  vec2 dh0 = sampleDepthHud(vUv);\n"
             + "  if (dh0.y >= 0.95) {\n"
             + "    fragColor = vec4(texture(uEnhancedTex, vUv).rgb, 1.0);\n"
             + "    return;\n"
             + "  }\n"
-            + "  float edgeFade = smoothstep(0.0, 0.035, vUv.x) * smoothstep(1.0, 0.965, vUv.x);\n"
+            + "  float edgeFade = smoothstep(0.0, 0.08, vUv.x) * smoothstep(1.0, 0.92, vUv.x);\n"
             + "  bool hit = false;\n"
             + "  float hitUvX = vUv.x;\n"
+            + "  float hitD = dh0.x;\n"
             + "  float minBgDepth = 2.0;\n"
             + "  float minBgUvX = vUv.x;\n"
             + "  for (int i = 0; i < 9; i++) {\n"
@@ -3405,21 +3447,24 @@ final class CaptureGlRenderer {
             + "      minBgUvX = candX;\n"
             + "    }\n"
             + "    if (dh.x >= ds - 0.045) {\n"
-            + "      float hp = dh.x - uConvDepth;\n"
+            + "      hitD = dh.x;\n"
+            + "      float hp = hitD - uConvDepth;\n"
             + "      if (hp > 0.0) hp *= edgeFade;\n"
-            + "      hitUvX = clamp(vUv.x + uEyeSign * uMaxDispUv * hp * (1.0 - dh.y), 0.001, 0.999);\n"
+            + "      hitUvX = clamp(vUv.x + uEyeSign * uMaxDispUv * hp * (1.0 - dh0.y), 0.001, 0.999);\n"
             + "      hit = true;\n"
             + "      break;\n"
             + "    }\n"
             + "  }\n"
             + "  if (hit) {\n"
-            + "    fragColor = vec4(texture(uEnhancedTex, vec2(hitUvX, vUv.y)).rgb, 1.0);\n"
+            + "    vec2 dhRef = sampleDepthHud(vec2(hitUvX, vUv.y));\n"
+            + "    if (dhRef.x >= hitD - 0.08) {\n"
+            + "      float hpRef = mix(hitD, dhRef.x, 0.5) - uConvDepth;\n"
+            + "      if (hpRef > 0.0) hpRef *= edgeFade;\n"
+            + "      hitUvX = clamp(vUv.x + uEyeSign * uMaxDispUv * hpRef * (1.0 - dh0.y), 0.001, 0.999);\n"
+            + "    }\n"
+            + "    fragColor = vec4(sampleSharpX(hitUvX, vUv.y), 1.0);\n"
             + "  } else {\n"
-            + "    float stepX = uTexelSize.x * 2.0;\n"
-            + "    vec3 cL = texture(uEnhancedTex, vec2(clamp(minBgUvX - stepX, 0.001, 0.999), vUv.y)).rgb;\n"
-            + "    vec3 cC = texture(uEnhancedTex, vec2(minBgUvX, vUv.y)).rgb;\n"
-            + "    vec3 cR = texture(uEnhancedTex, vec2(clamp(minBgUvX + stepX, 0.001, 0.999), vUv.y)).rgb;\n"
-            + "    fragColor = vec4(0.25 * cL + 0.50 * cC + 0.25 * cR, 1.0);\n"
+            + "    fragColor = vec4(sampleSharpX(minBgUvX, vUv.y), 1.0);\n"
             + "  }\n"
             + "}\n";
 }

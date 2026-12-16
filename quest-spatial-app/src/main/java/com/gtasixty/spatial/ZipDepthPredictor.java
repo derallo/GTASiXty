@@ -10,12 +10,14 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
+import ai.onnxruntime.providers.NNAPIFlags;
 
 /**
  * Asynchronous background ONNX Runtime inference engine for {@code fabiotosi92/ZipDepth}
@@ -29,7 +31,7 @@ import ai.onnxruntime.OrtSession;
 final class ZipDepthPredictor {
 
     private static final String TAG = "GTA60-Depth";
-    private static final String MODEL_ASSET_PATH = "models/zipdepth_base_npu_320x192.onnx";
+    private static final String MODEL_ASSET_PATH = "models/zipdepth_base_npu_224x128.onnx";
     static final int MODEL_W = GtaDepthEnhancer.MODEL_W;
     static final int MODEL_H = GtaDepthEnhancer.MODEL_H;
     private static final int PIXEL_COUNT = MODEL_W * MODEL_H;
@@ -85,6 +87,10 @@ final class ZipDepthPredictor {
 
     boolean hasValidPrediction() {
         return hasValidPrediction;
+    }
+
+    boolean hasNewUnpolledDepth() {
+        return hasValidPrediction && publishedSeq != lastPolledSeq;
     }
 
     void resetHistory() {
@@ -304,28 +310,71 @@ final class ZipDepthPredictor {
             }
 
             ortEnv = OrtEnvironment.getEnvironment();
-            OrtSession.SessionOptions opts = null;
-            try {
-                opts = new OrtSession.SessionOptions();
-                opts.setIntraOpNumThreads(3);
-                opts.setInterOpNumThreads(1);
-                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
-                try {
-                    opts.addConfigEntry("session.intra_op.allow_spinning", "0");
-                    opts.addXnnpack(Collections.singletonMap("intra_op_num_threads", "3"));
-                    ortSession = ortEnv.createSession(modelBytes, opts);
-                    Log.i(TAG, String.format(Locale.US,
-                            "ZipDepth ORT session ready (XNNPACK, %dB, %dx%d)",
-                            modelBytes.length, MODEL_W, MODEL_H));
-                    return true;
-                } catch (Throwable xnnEx) {
-                    Log.i(TAG, "XNNPACK unavailable, falling back to ORT CPU: " + xnnEx.getMessage());
-                }
-            } finally {
-                if (opts != null) {
-                    try { opts.close(); } catch (Throwable ignored) {}
+
+            // Benchmark NNAPI (FP16 Hexagon/Adreno) vs 4-thread XNNPACK on Quest 3 and keep the faster valid provider.
+            OrtSession nnSession = null;
+            double nnMs = Double.POSITIVE_INFINITY;
+            try (OrtSession.SessionOptions nnOpts = new OrtSession.SessionOptions()) {
+                nnOpts.setIntraOpNumThreads(2);
+                nnOpts.setInterOpNumThreads(1);
+                nnOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+                nnOpts.addNnapi(EnumSet.of(NNAPIFlags.USE_FP16));
+                nnSession = ortEnv.createSession(modelBytes, nnOpts);
+                nnMs = benchmarkSessionMs(nnSession);
+            } catch (Throwable nnEx) {
+                Log.i(TAG, "NNAPI FP16 unavailable: " + nnEx.getMessage());
+                if (nnSession != null) {
+                    try { nnSession.close(); } catch (Throwable ignored) {}
+                    nnSession = null;
                 }
             }
+
+            OrtSession xnnSession = null;
+            double xnnMs = Double.POSITIVE_INFINITY;
+            for (OrtSession.SessionOptions.OptLevel optLvl : new OrtSession.SessionOptions.OptLevel[]{
+                    OrtSession.SessionOptions.OptLevel.BASIC_OPT,
+                    OrtSession.SessionOptions.OptLevel.ALL_OPT}) {
+                try (OrtSession.SessionOptions xnnOpts = new OrtSession.SessionOptions()) {
+                    // Horizon OS limits VR apps to Cpus_allowed_list: 3-5 (3 Cortex-A715 cores); keep ORT intraOp=1
+                    // and XNNPACK intra_op_num_threads=3 so spinning threads never oversubscribe the 3-core cpuset.
+                    xnnOpts.setIntraOpNumThreads(1);
+                    xnnOpts.setInterOpNumThreads(1);
+                    xnnOpts.setOptimizationLevel(optLvl);
+                    xnnOpts.addXnnpack(Collections.singletonMap("intra_op_num_threads", "3"));
+                    xnnSession = ortEnv.createSession(modelBytes, xnnOpts);
+                    xnnMs = benchmarkSessionMs(xnnSession);
+                    break;
+                } catch (Throwable xnnEx) {
+                    if (xnnSession != null) {
+                        try { xnnSession.close(); } catch (Throwable ignored) {}
+                        xnnSession = null;
+                    }
+                    Log.i(TAG, "XNNPACK (" + optLvl + ") unavailable: " + xnnEx.getMessage());
+                }
+            }
+
+            if (nnSession != null && nnMs <= xnnMs) {
+                if (xnnSession != null) {
+                    try { xnnSession.close(); } catch (Throwable ignored) {}
+                }
+                ortSession = nnSession;
+                Log.i(TAG, String.format(Locale.US,
+                        "ZipDepth ORT session ready (selected=NNAPI_FP16 %.1fms vs XNNPACK %.1fms, %dx%d)",
+                        nnMs, xnnMs, MODEL_W, MODEL_H));
+                return true;
+            }
+            if (xnnSession != null && Double.isFinite(xnnMs)) {
+                if (nnSession != null) {
+                    try { nnSession.close(); } catch (Throwable ignored) {}
+                }
+                ortSession = xnnSession;
+                Log.i(TAG, String.format(Locale.US,
+                        "ZipDepth ORT session ready (selected=XNNPACK_3T %.1fms vs NNAPI %.1fms, %dx%d)",
+                        xnnMs, nnMs, MODEL_W, MODEL_H));
+                return true;
+            }
+            if (nnSession != null) { try { nnSession.close(); } catch (Throwable ignored) {} }
+            if (xnnSession != null) { try { xnnSession.close(); } catch (Throwable ignored) {} }
 
             try (OrtSession.SessionOptions cpuOpts = new OrtSession.SessionOptions()) {
                 cpuOpts.setIntraOpNumThreads(3);
@@ -333,7 +382,7 @@ final class ZipDepthPredictor {
                 cpuOpts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
                 ortSession = ortEnv.createSession(modelBytes, cpuOpts);
                 Log.i(TAG, String.format(Locale.US,
-                        "ZipDepth ORT session ready (CPU, %dB, %dx%d)",
+                        "ZipDepth ORT session ready (CPU_3T, %dB, %dx%d)",
                         modelBytes.length, MODEL_W, MODEL_H));
                 return true;
             }
@@ -342,6 +391,45 @@ final class ZipDepthPredictor {
             closeOrt();
             return false;
         }
+    }
+
+    private double benchmarkSessionMs(OrtSession session) throws Exception {
+        for (int i = 0; i < PIXEL_COUNT; i++) {
+            final float g = (i % MODEL_W) / (float) MODEL_W;
+            final float v = (i / MODEL_W) / (float) MODEL_H;
+            chwInput[i] = 0.25f + 0.5f * g;
+            chwInput[PIXEL_COUNT + i] = 0.20f + 0.6f * v;
+            chwInput[2 * PIXEL_COUNT + i] = 0.40f;
+        }
+        // 1 warmup + 2 timed runs
+        for (int run = 0; run < 3; run++) {
+            tensorBuf.position(0);
+            final long t0 = System.nanoTime();
+            try (OnnxTensor inT = OnnxTensor.createTensor(ortEnv, tensorBuf, INPUT_SHAPE);
+                 OrtSession.Result res = session.run(Collections.singletonMap("image", inT))) {
+                final OnnxTensor outT = (OnnxTensor) res.get(0);
+                final FloatBuffer fb = outT.getFloatBuffer();
+                if (fb == null || fb.remaining() < PIXEL_COUNT) {
+                    return Double.POSITIVE_INFINITY;
+                }
+                fb.get(rawDepthTopDown, 0, PIXEL_COUNT);
+            }
+            final double ms = (System.nanoTime() - t0) / 1e6;
+            if (run == 0) {
+                float min = Float.POSITIVE_INFINITY;
+                float max = Float.NEGATIVE_INFINITY;
+                for (int i = 0; i < PIXEL_COUNT; i++) {
+                    final float val = rawDepthTopDown[i];
+                    if (!Float.isFinite(val)) return Double.POSITIVE_INFINITY;
+                    if (val < min) min = val;
+                    if (val > max) max = val;
+                }
+                if (!(max - min > 1e-4f)) return Double.POSITIVE_INFINITY;
+            } else if (run == 2) {
+                return ms;
+            }
+        }
+        return Double.POSITIVE_INFINITY;
     }
 
     private void closeOrt() {

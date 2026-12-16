@@ -151,7 +151,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private CheckBox autoHideCheck;
     private Button updateBtn;
     private boolean syncingAutoHideCheck = false;
+    private final Runnable stopAllStreamsSink = this::stopAllStreamsCleanly;
+    private final Runnable benchZipDepthSink = this::runZipDepthBenchOnUi;
     private boolean wasStopped = false;
+
+    private void runZipDepthBenchOnUi() {
+        if (!directMode) {
+            enterDirectMode();
+        }
+        if (direct != null) {
+            uiHandler.postDelayed(() -> direct.runZipDepthBench(), 350L);
+        }
+    }
     private static final long AUTO_HIDE_ON_CONTROLLER_MS = 6000L;
     private static final long AUTO_HIDE_AFTER_MANUAL_OPEN_MS = 8000L;
     private Button modeBtn;
@@ -887,7 +898,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         });
         syncMenuOverlayOpen();
-        SpatialDisplayBridge.registerStopStreamSink(this::stopAllStreamsCleanly);
+        SpatialDisplayBridge.registerStopStreamSink(stopAllStreamsSink);
+        SpatialDisplayBridge.registerBenchZipDepthSink(benchZipDepthSink);
         SpatialDisplayBridge.registerGamepadSink(new SpatialDisplayBridge.GamepadSink() {
             @Override
             public boolean onGamepadKey(KeyEvent event) {

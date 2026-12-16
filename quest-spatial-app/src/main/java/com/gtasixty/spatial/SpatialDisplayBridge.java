@@ -279,6 +279,7 @@ public final class SpatialDisplayBridge {
     private static WeakReference<SpatialListener> spatialRef = new WeakReference<>(null);
     private static WeakReference<GamepadSink> gamepadRef = new WeakReference<>(null);
     private static WeakReference<Runnable> stopStreamRef = new WeakReference<>(null);
+    private static WeakReference<Runnable> benchZipDepthRef = new WeakReference<>(null);
     private static WeakReference<Runnable> showHudRef = new WeakReference<>(null);
     private static WeakReference<FrameSnapshotProvider> snapshotProviderRef = new WeakReference<>(null);
     private static volatile android.view.Surface stereoVideoSurface = null;
@@ -491,6 +492,17 @@ public final class SpatialDisplayBridge {
 
     static void requestShowHud() {
         final Runnable sink = showHudRef.get();
+        if (sink != null) {
+            MAIN.post(sink);
+        }
+    }
+
+    static void registerBenchZipDepthSink(Runnable sink) {
+        benchZipDepthRef = new WeakReference<>(sink);
+    }
+
+    static void requestZipDepthBench() {
+        final Runnable sink = benchZipDepthRef.get();
         if (sink != null) {
             MAIN.post(sink);
         }

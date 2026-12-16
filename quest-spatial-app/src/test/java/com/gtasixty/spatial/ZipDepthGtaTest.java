@@ -80,6 +80,57 @@ public class ZipDepthGtaTest {
     }
 
     @Test
+    public void normalizeInverseDepth_expandsSkewedOutdoorMidgroundWhileAnchoringSky() {
+        final int w = GtaDepthEnhancer.MODEL_W;
+        final int h = GtaDepthEnhancer.MODEL_H;
+        final float[] skewed = new float[w * h];
+        final short[] outHalf = new short[w * h];
+        final byte[] outU8 = new byte[w * h];
+
+        // Realistic outdoor 1/Z skew:
+        // - Top 35% sky: 0.03
+        // - Next 35% distant buildings/trees: 0.08
+        // - Next 15% midground traffic/road: 0.16
+        // - Bottom 15% close bumper/asphalt: 0.95
+        for (int row = 0; row < h; row++) {
+            float frac = (float) row / h;
+            float val;
+            if (frac < 0.35f) {
+                val = 0.03f;
+            } else if (frac < 0.70f) {
+                val = 0.08f;
+            } else if (frac < 0.85f) {
+                val = 0.16f;
+            } else {
+                val = 0.95f;
+            }
+            for (int col = 0; col < w; col++) {
+                skewed[row * w + col] = val;
+            }
+        }
+
+        GtaDepthEnhancer enhancer = new GtaDepthEnhancer();
+        enhancer.normalizeInverseDepth(skewed, w, h, outHalf, outU8);
+
+        int skyGlRow = h - 8;
+        int treesGlRow = (int) (h * 0.45f);
+        int midTrafficGlRow = (int) (h * 0.22f);
+        int nearRoadGlRow = 6;
+
+        int sky = outU8[skyGlRow * w + (w / 2)] & 0xFF;
+        int trees = outU8[treesGlRow * w + (w / 2)] & 0xFF;
+        int midTraffic = outU8[midTrafficGlRow * w + (w / 2)] & 0xFF;
+        int nearRoad = outU8[nearRoadGlRow * w + (w / 2)] & 0xFF;
+
+        // Pure linear [0.03..0.95] would crush trees (0.08 -> ~14) and midTraffic (0.16 -> ~36).
+        // CDF-blended normalization keeps sky anchored near 0 while expanding trees & midground traffic!
+        assertTrue("Sky must stay anchored near 0, got " + sky, sky < 20);
+        assertTrue("Trees/buildings should expand well above linear (~14), got " + trees, trees > 55);
+        assertTrue("Midground traffic should reach near screen convergence (~115+), got " + midTraffic, midTraffic > 105);
+        assertTrue("Near road should reach foreground (>230), got " + nearRoad, nearRoad > 230);
+    }
+
+    @Test
     public void analyzeGtaFrame_detectsDrivingOnFootSteeringAndPureModes() {
         final int w = 32;
         final int h = 18;

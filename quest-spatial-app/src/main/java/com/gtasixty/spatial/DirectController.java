@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * "Direct" transport: the headset talks to the console itself, with no PC in the path.
@@ -103,9 +104,19 @@ final class DirectController {
     private String availableUpdateVersion = "";
 
     private final Object depthLock = new Object();
+    private final ExecutorService depthIo = Executors.newSingleThreadExecutor(r -> {
+        final Thread t = new Thread(r, "GTA60-DirectDepthBridge");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean depthBridgeBusy = new AtomicBoolean(false);
+    private final AtomicReference<String> pendingDepthPayloadB64 = new AtomicReference<>("");
     private ZipDepthPredictor depthPredictor;
     private final GtaDepthEnhancer depthEnhancer = new GtaDepthEnhancer();
     private final GlobalMotionEstimator depthMotionEstimator = new GlobalMotionEstimator();
+    private GtaDepthEnhancer.FrameParams lastGtaParams = new GtaDepthEnhancer.FrameParams();
+    private float lastGmTx = 0.0f;
+    private float lastGmTy = 0.0f;
     private final byte[] depthU8Scratch = new byte[ZipDepthPredictor.MODEL_W * ZipDepthPredictor.MODEL_H];
     private final byte[] depthRespBuf = new byte[52 + ZipDepthPredictor.MODEL_W * ZipDepthPredictor.MODEL_H];
 
@@ -131,6 +142,8 @@ final class DirectController {
         }
         if (settings.zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_OFF) {
             closeDepthPredictor();
+        } else if (isVisible()) {
+            prewarmDepthPredictorAsync();
         }
         pushZipDepthToJs(settings);
     };
@@ -145,6 +158,7 @@ final class DirectController {
     private volatile boolean activityPaused = false;
     /** True once the page completed the data-channel handshake and media is actually flowing. */
     private volatile boolean pageStreaming;
+    private volatile boolean benchActive;
 
     private volatile String sessionId = "";
     private volatile XboxDirect.Console selected;
@@ -245,6 +259,40 @@ final class DirectController {
         notifyMainOverlayChanged();
     }
 
+    void runZipDepthBench() {
+        if (!visible || webView == null) return;
+        if (!pageLoaded) {
+            handler.postDelayed(this::runZipDepthBench, 400L);
+            return;
+        }
+        benchActive = true;
+        prewarmDepthPredictorAsync();
+        hideHud();
+        SpatialDisplayBridge.setDirectStereoCapable(true);
+        final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
+        final int mode = ds.zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_OFF
+                ? SpatialDisplayBridge.ZIP_DEPTH_GTA : ds.zipDepthMode;
+        webView.evaluateJavascript(
+                "GTA60Direct.setZipDepth(" + mode + "," + ds.zipDepthStrengthPct + ");"
+                        + "GTA60Direct.setStereoOutput(true);"
+                        + "GTA60Direct.runBench(300);",
+                null);
+    }
+
+    private void prewarmDepthPredictorAsync() {
+        if (depthPredictor != null || depthIo.isShutdown()) return;
+        try {
+            depthIo.execute(() -> {
+                synchronized (depthLock) {
+                    if (visible && depthPredictor == null
+                            && SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+                        depthPredictor = new ZipDepthPredictor(activity);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
     void setAvailableUpdateBadge(String versionName) {
         availableUpdateVersion = versionName == null ? "" : versionName;
         if (updateBtn != null && !availableUpdateVersion.isEmpty()) {
@@ -273,6 +321,9 @@ final class DirectController {
                             + ");GTA60Direct.setZipDepth(" + ds.zipDepthMode + "," + ds.zipDepthStrengthPct
                             + ");GTA60Direct.setStereoOutput(" + SpatialDisplayBridge.isDirectStereoActive() + ")",
                     null);
+        }
+        if (SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+            prewarmDepthPredictorAsync();
         }
         updateButtons();
         if (xbox.signedIn()) {
@@ -372,6 +423,7 @@ final class DirectController {
         } catch (Exception ignored) {
         }
         io.shutdownNow();
+        depthIo.shutdownNow();
         if (activeId != null && !activeId.isEmpty()) {
             final Thread stopThread = new Thread(() -> xbox.stop(activeId), "direct-stop");
             stopThread.setDaemon(true);
@@ -435,12 +487,16 @@ final class DirectController {
     }
 
     private void closeDepthPredictor() {
+        pendingDepthPayloadB64.set("");
         final ZipDepthPredictor p;
         synchronized (depthLock) {
             p = depthPredictor;
             depthPredictor = null;
             depthEnhancer.reset();
             depthMotionEstimator.reset();
+            lastGtaParams = new GtaDepthEnhancer.FrameParams();
+            lastGmTx = 0.0f;
+            lastGmTy = 0.0f;
         }
         if (p != null) {
             p.close();
@@ -1468,6 +1524,15 @@ final class DirectController {
                 });
             } else if ("padResync".equals(state)) {
                 Log.i(TAG, "virtual pad re-synced on the console");
+            } else if ("benchDone".equals(state)) {
+                benchActive = false;
+                runOnUi(() -> {
+                    SpatialDisplayBridge.setDirectStereoCapable(visible && pageStreaming);
+                    if (!streaming && bar != null) {
+                        bar.setVisibility(View.VISIBLE);
+                        notifyMainOverlayChanged();
+                    }
+                });
             }
         }
 
@@ -1512,63 +1577,143 @@ final class DirectController {
         }
 
         /**
-         * Exchanges a bottom-up 320x192 RGB8 frame + optional 32x18 optical-flow grid from
-         * direct.js for GTA camera/depth weights and any newly finished U8 depth map.
+         * Fast (<0.01 ms) non-blocking readiness check so direct.js only reads PBOs when both
+         * the bridge worker and ONNX predictor are idle.
          */
         @JavascriptInterface
-        public String exchangeDepth(String rgbB64, String flowB64, int mode, int strengthPct) {
-            if (mode == SpatialDisplayBridge.ZIP_DEPTH_OFF || !pageStreaming) {
-                return "";
+        public boolean isDepthIdle() {
+            if ((!pageStreaming && !benchActive) || depthBridgeBusy.get()) return false;
+            final ZipDepthPredictor p = depthPredictor;
+            return p == null || p.isReadyForFrame();
+        }
+
+        /**
+         * Fire-and-forget async submission: decodes Base64 RGB (224x128) + flow (32x18), runs
+         * camera/GTA motion analysis, and feeds ZipDepth completely off the WebView thread.
+         */
+        @JavascriptInterface
+        public void submitDepthAsync(String rgbB64, String flowB64, int mode, int strengthPct) {
+            if (mode == SpatialDisplayBridge.ZIP_DEPTH_OFF || (!pageStreaming && !benchActive) || depthIo.isShutdown()) {
+                return;
+            }
+            if (!depthBridgeBusy.compareAndSet(false, true)) {
+                return;
             }
             try {
-                synchronized (depthLock) {
-                    if (depthPredictor == null) {
-                        depthPredictor = new ZipDepthPredictor(activity);
+                depthIo.execute(() -> {
+                    try {
+                        processDepthSubmissionBg(rgbB64, flowB64, mode, strengthPct);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "submitDepthAsync bg failed: " + t.getMessage());
+                    } finally {
+                        depthBridgeBusy.set(false);
                     }
-                    if (rgbB64 != null && !rgbB64.isEmpty()) {
-                        final byte[] rgb = Base64.decode(rgbB64, Base64.NO_WRAP);
-                        depthPredictor.trySubmitBottomUpRgbBytes(rgb, 0, rgb.length);
-                    }
-                    byte[] flow = null;
-                    float gmTx = 0.0f;
-                    float gmTy = 0.0f;
-                    float gmSx = 0.0f;
-                    float gmSy = 0.0f;
-                    if (flowB64 != null && !flowB64.isEmpty()) {
-                        flow = Base64.decode(flowB64, Base64.NO_WRAP);
-                        if (depthMotionEstimator.estimate(flow, 32, 18, 0.08f)) {
-                            gmTx = depthMotionEstimator.getTx();
-                            gmTy = depthMotionEstimator.getTy();
-                            gmSx = depthMotionEstimator.getSx();
-                            gmSy = depthMotionEstimator.getSy();
-                        }
-                    }
-                    final GtaDepthEnhancer.FrameParams p = depthEnhancer.analyzeGtaFrame(
-                            mode, strengthPct, gmTx, gmTy, gmSx, gmSy, flow, 32, 18, 0.08f);
-                    final boolean hasNewDepth = depthPredictor.pollLatestDepthU8Bytes(depthU8Scratch);
-                    final ByteBuffer bb = ByteBuffer.wrap(depthRespBuf, 0, 52).order(ByteOrder.LITTLE_ENDIAN);
-                    bb.putFloat(p.carWeight);
-                    bb.putFloat(p.playerWeight);
-                    bb.putFloat(p.fwdMotionWeight);
-                    bb.putFloat(p.groundWeight);
-                    bb.putFloat(p.foeX);
-                    bb.putFloat(p.horizonV);
-                    bb.putFloat(p.steerShiftX);
-                    bb.putFloat(p.fwdExpansion);
-                    bb.putFloat(p.maxDisparityUv);
-                    bb.putFloat(p.convergenceDepth);
-                    bb.putFloat(gmTx);
-                    bb.putFloat(gmTy);
-                    bb.putFloat(hasNewDepth ? 1.0f : 0.0f);
-                    if (hasNewDepth) {
-                        System.arraycopy(depthU8Scratch, 0, depthRespBuf, 52, depthU8Scratch.length);
-                        return Base64.encodeToString(depthRespBuf, 0, 52 + depthU8Scratch.length, Base64.NO_WRAP);
-                    }
-                    return Base64.encodeToString(depthRespBuf, 0, 52, Base64.NO_WRAP);
-                }
+                });
             } catch (Throwable t) {
-                Log.w(TAG, "exchangeDepth failed: " + t.getMessage());
+                depthBridgeBusy.set(false);
+            }
+        }
+
+        /**
+         * Fast (<0.01 ms) non-blocking poll returning any newly packaged Base64 depth+params
+         * payload, or "" if nothing new finished since the last poll.
+         */
+        @JavascriptInterface
+        public String pollDepthResult(int mode, int strengthPct) {
+            if (mode == SpatialDisplayBridge.ZIP_DEPTH_OFF || (!pageStreaming && !benchActive)) {
                 return "";
+            }
+            final ZipDepthPredictor p = depthPredictor;
+            if (p != null && p.hasNewUnpolledDepth() && !depthIo.isShutdown()
+                    && depthBridgeBusy.compareAndSet(false, true)) {
+                try {
+                    depthIo.execute(() -> {
+                        try {
+                            packLatestDepthOnlyBg(mode, strengthPct);
+                        } finally {
+                            depthBridgeBusy.set(false);
+                        }
+                    });
+                } catch (Throwable t) {
+                    depthBridgeBusy.set(false);
+                }
+            }
+            return pendingDepthPayloadB64.getAndSet("");
+        }
+
+        private void processDepthSubmissionBg(String rgbB64, String flowB64, int mode, int strengthPct) {
+            synchronized (depthLock) {
+                if ((!pageStreaming && !benchActive) || mode == SpatialDisplayBridge.ZIP_DEPTH_OFF) return;
+                if (depthPredictor == null) {
+                    depthPredictor = new ZipDepthPredictor(activity);
+                }
+                if (rgbB64 != null && !rgbB64.isEmpty()) {
+                    final byte[] rgb = Base64.decode(rgbB64, Base64.NO_WRAP);
+                    depthPredictor.trySubmitBottomUpRgbBytes(rgb, 0, rgb.length);
+                }
+                byte[] flow = null;
+                float gmTx = 0.0f;
+                float gmTy = 0.0f;
+                float gmSx = 0.0f;
+                float gmSy = 0.0f;
+                if (flowB64 != null && !flowB64.isEmpty()) {
+                    flow = Base64.decode(flowB64, Base64.NO_WRAP);
+                    if (depthMotionEstimator.estimate(flow, 32, 18, 0.08f)) {
+                        gmTx = depthMotionEstimator.getTx();
+                        gmTy = depthMotionEstimator.getTy();
+                        gmSx = depthMotionEstimator.getSx();
+                        gmSy = depthMotionEstimator.getSy();
+                    }
+                }
+                lastGtaParams = depthEnhancer.analyzeGtaFrame(
+                        mode, strengthPct, gmTx, gmTy, gmSx, gmSy, flow, 32, 18, 0.08f);
+                lastGmTx = gmTx;
+                lastGmTy = gmTy;
+                publishDepthPayloadLocked(depthPredictor.pollLatestDepthU8Bytes(depthU8Scratch));
+            }
+        }
+
+        private void packLatestDepthOnlyBg(int mode, int strengthPct) {
+            synchronized (depthLock) {
+                if ((!pageStreaming && !benchActive) || depthPredictor == null) return;
+                final float clampedStrength = Math.max(
+                        SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT,
+                        Math.min(SpatialDisplayBridge.MAX_DEPTH_STRENGTH_PCT, strengthPct));
+                lastGtaParams.maxDisparityUv = 0.005f + (clampedStrength / 100.0f) * 0.017f;
+                final boolean hasNew = depthPredictor.pollLatestDepthU8Bytes(depthU8Scratch);
+                if (hasNew) {
+                    publishDepthPayloadLocked(true);
+                }
+            }
+        }
+
+        private void publishDepthPayloadLocked(boolean hasNewDepth) {
+            // Do not overwrite an unconsumed payload that contained a full depth map with a params-only packet.
+            if (!hasNewDepth) {
+                final String prev = pendingDepthPayloadB64.get();
+                if (prev != null && prev.length() > 120) return;
+            }
+            final GtaDepthEnhancer.FrameParams p = lastGtaParams;
+            final ByteBuffer bb = ByteBuffer.wrap(depthRespBuf, 0, 52).order(ByteOrder.LITTLE_ENDIAN);
+            bb.putFloat(p.carWeight);
+            bb.putFloat(p.playerWeight);
+            bb.putFloat(p.fwdMotionWeight);
+            bb.putFloat(p.groundWeight);
+            bb.putFloat(p.foeX);
+            bb.putFloat(p.horizonV);
+            bb.putFloat(p.steerShiftX);
+            bb.putFloat(p.fwdExpansion);
+            bb.putFloat(p.maxDisparityUv);
+            bb.putFloat(p.convergenceDepth);
+            bb.putFloat(lastGmTx);
+            bb.putFloat(lastGmTy);
+            bb.putFloat(hasNewDepth ? 1.0f : 0.0f);
+            if (hasNewDepth) {
+                System.arraycopy(depthU8Scratch, 0, depthRespBuf, 52, depthU8Scratch.length);
+                pendingDepthPayloadB64.set(
+                        Base64.encodeToString(depthRespBuf, 0, 52 + depthU8Scratch.length, Base64.NO_WRAP));
+            } else {
+                pendingDepthPayloadB64.set(Base64.encodeToString(depthRespBuf, 0, 52, Base64.NO_WRAP));
             }
         }
 

@@ -118,8 +118,8 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         private const val JIMMYS_ROOM_TV_WIDTH_M = 2.100f
         private val JIMMYS_ROOM_TV_LOCAL_POS = Vector3(0f, 1.750f, 2.420f)
         private const val STEREO_OVERLAY_FORWARD_OFFSET_M = 0.002f
-        private const val STEREO_PANEL_PX_W = 3840
-        private const val STEREO_PANEL_PX_H = 1080
+        private const val STEREO_PANEL_PX_W = 4480
+        private const val STEREO_PANEL_PX_H = 1440
         private const val STEREO_PANEL_DPI = 256
     }
 
@@ -233,6 +233,9 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             SpatialDisplayBridge.applyFromUi(this@SpatialMainActivity, updated)
             if (intent.getBooleanExtra("recenter", false)) {
                 SpatialDisplayBridge.requestRecenter()
+            }
+            if (intent.getBooleanExtra("benchZipDepth", false)) {
+                SpatialDisplayBridge.requestZipDepthBench()
             }
         }
     }
@@ -764,7 +767,7 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         val w = if (inRoom) JIMMYS_ROOM_TV_WIDTH_M else currentSettings.widthMeters
         val curve = if (inRoom) 0 else currentSettings.curvePct
         val scale = currentSettings.panelScale
-        reshapePanelNow(w, curve, scale, shapeChanged = true, scaleChanged = false)
+        reshapePanelNow(w, curve, scale, shapeChanged = true, scaleChanged = true)
         Log.i(TAG, "Main panel stereoMode=${if (stereoLeftRight) "LeftRight" else "None"}")
     }
 
@@ -817,8 +820,8 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         stereoLeftRight: Boolean = appliedMainPanelStereo
     ): PanelConfigOptions {
         val heightM = widthM / SpatialDisplayBridge.ASPECT_RATIO
-        val pxW = SpatialDisplayBridge.panelPxW(panelScale)
-        val pxH = SpatialDisplayBridge.panelPxH(panelScale)
+        val pxW = if (stereoLeftRight) STEREO_PANEL_PX_W else SpatialDisplayBridge.panelPxW(panelScale)
+        val pxH = if (stereoLeftRight) STEREO_PANEL_PX_H else SpatialDisplayBridge.panelPxH(panelScale)
         val dpi = SpatialDisplayBridge.panelDpi(panelScale)
         val shape: UIPanelShapeOptions = if (curvePct <= 0) {
             QuadShapeOptions(widthM, heightM)
@@ -955,8 +958,8 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             // PanelSceneObject.reshape() only recreates PanelShape and keeps the old VirtualDisplay
             // backing surface. Call resize(pxW, pxH, dpi) so VirtualDevice matches SurfaceView 1:1
             // and never introduces a Y-offset / bottom crop after runtime panelScale changes.
-            val pxW = SpatialDisplayBridge.panelPxW(panelScale)
-            val pxH = SpatialDisplayBridge.panelPxH(panelScale)
+            val pxW = if (appliedMainPanelStereo) STEREO_PANEL_PX_W else SpatialDisplayBridge.panelPxW(panelScale)
+            val pxH = if (appliedMainPanelStereo) STEREO_PANEL_PX_H else SpatialDisplayBridge.panelPxH(panelScale)
             val dpi = SpatialDisplayBridge.panelDpi(panelScale)
             pso.resize(pxW, pxH, dpi, null)
             pso.clearCrop()

@@ -62,12 +62,12 @@ Built in OpenGL ES 3.0 / 3.1 directly on the Quest 3's Snapdragon XR2 Gen 2 (Adr
 
 ### ZipDepth 3D Stereo Mode & GTA Depth Fusion (`ZipDepthPredictor` + `GtaDepthEnhancer`)
 
-- **Monoscopic-Once, Stereo-Last**: All existing upscaling, foliage TAA, optical flow, and `FG60/FG90/FG120` synthesis run **once** monoscopically into `fboEnhanced`, then an asynchronous **ZipDepth** (`fabiotosi92/ZipDepth` `zipdepth_base_npu`, `320×192` ONNX Runtime XNNPACK via 2-slot non-blocking PBOs) predicts inverse depth for a 9-step ray-marched stereo DIBR pass (`FRAG_STEREO_DIBR`, with sub-frame motion advection during `FG60/90/120` frames).
+- **Monoscopic-Once, Stereo-Last**: All existing upscaling, foliage TAA, optical flow, and `FG60/FG90/FG120` synthesis run **once** monoscopically into `fboEnhanced`, then an asynchronous **ZipDepth** (`fabiotosi92/ZipDepth` `zipdepth_base_npu`, `6.06 MB` QDQ INT8 `224×128` ONNX Runtime auto-benchmarked across **NNAPI Hexagon NPU / Adreno** at `~47 ms` and **3-thread XNNPACK** via non-blocking PBOs + dedicated async Direct bridge) predicts inverse depth for a continuous 9-plane front-to-back ray-marched stereo DIBR pass with 4-tap clamped Catmull-Rom reconstruction (`FRAG_STEREO_DIBR`) and optical-flow depth advection across intermediate frames.
 - **GTA-Specific Depth Enhancements (`GtaDepthEnhancer.java` + `FRAG_DEPTH_FUSE`)**:
   - **Automatic GTA Gameplay Adaptation**: `GTA` mode automatically distinguishes driving vs. third-person on-foot gameplay from optical-flow ego-stationarity and lateral flank speed (with no manual mode switching), reinforcing the car hood/roof or off-center character silhouette while relaxing priors during cutscenes, menus, or camera pans.
   - **Forward-Motion Parallax & Steering**: Estimates the camera Focus-of-Expansion (`FOE`) from optical flow to boost radial roadside speed parallax and shift steering hood bias cleanly into depth.
-  - **HUD Screen-Plane Lock & Anti-Pumping**: Excludes the GTA minimap, top-right HUD, reticle, and static subtitles from percentile normalization (and pins them to zero parallax so HUD text stays razor-sharp), anchors sky depth with an asymmetric EMA, and blends a below-horizon ground perspective floor.
-- **Zero-Copy OpenXR Stereo Layer (All Streaming Modes)**: Supported across **Capture (LAN & USB-C)**, **PC Relay**, **PlayStation Remote Play**, and **Xbox Direct (Remote Play)** via `StereoMode.LeftRight` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** (`Off / GTA / Standard`) + **3D Depth Strength** (`10%–100%`).
+  - **HUD Screen-Plane Lock, CDF Midground Expansion & Anti-Pumping**: Excludes the GTA minimap, top-right HUD, reticle, and static subtitles from percentile normalization (and pins them to zero parallax so HUD text stays razor-sharp), blends a temporally smoothed cumulative histogram CDF with linear `1/Z` depth so skewed outdoor scenes spread trees, traffic, and buildings cleanly across the stereo volume while keeping sky anchored at `0.0`, and blends a below-horizon ground perspective floor.
+- **Zero-Copy `4480×1440` OpenXR Stereo Layer (All Streaming Modes)**: Supported across **Capture (LAN & USB-C)**, **PC Relay**, **PlayStation Remote Play**, and **Xbox Direct (Remote Play)** via `4480×1440` (`2240×1440`/eye) `StereoMode.LeftRight` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** (`Off / GTA / Standard`) + **3D Depth Strength** (`10%–100%`).
 
 ### Windows PC D3D12 Pipeline (`src/`)
 
@@ -115,7 +115,7 @@ When using the Windows PC streamer (`GTA-Sixty.exe`), an optional NVIDIA D3D12 G
 ## Building From Source
 
 ### Requirements
-- **Quest 3 APK (`quest-spatial-app/`)**: Android SDK (API 35) + JDK 17 (plus Python 3 with PyTorch/ONNX only if regenerating `quest-spatial-app/src/main/assets/models/zipdepth_base_npu_320x192.onnx` via `scripts/export_zipdepth_onnx.py`; `scripts\build-quest-apk.ps1` auto-exports if missing).
+- **Quest 3 APK (`quest-spatial-app/`)**: Android SDK (API 35) + JDK 17 (plus Python 3 with PyTorch/ONNX only if regenerating `quest-spatial-app/src/main/assets/models/zipdepth_base_npu_224x128.onnx` via `scripts/export_zipdepth_onnx.py`; `scripts\build-quest-apk.ps1` auto-exports if missing).
 - **Linux Capture Server (`linux-capture/`)**: CMake, C++20 compiler, FFmpeg (`libavcodec`/`libavutil`), ALSA (`libasound2-dev`), Intel/AMD VA-API (`libva`).
 - **Windows PC Streamer (`src/`)**: Windows 10/11 x64, NVIDIA GPU (NVENC/NVOFA), Visual Studio 2022 (C++), CMake, Ninja, Windows SDK `dxc.exe`.
 

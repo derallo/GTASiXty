@@ -10,12 +10,12 @@ package com.gtasixty.spatial;
  */
 final class GtaDepthEnhancer {
 
-    static final int MODEL_W = 320;
-    static final int MODEL_H = 192;
-    static final float DEFAULT_CONVERGENCE_DEPTH = 0.52f;
+    static final int MODEL_W = 224;
+    static final int MODEL_H = 128;
+    static final float DEFAULT_CONVERGENCE_DEPTH = 0.45f;
 
     private static final float CENTER_NORM = 128.0f / 255.0f;
-    private static final float NORM_EMA_ALPHA = 0.14f;
+    private static final float NORM_EMA_ALPHA = 0.16f;
     private static final int HIST_BINS = 128;
 
     static final class FrameParams {
@@ -32,6 +32,8 @@ final class GtaDepthEnhancer {
     }
 
     private final int[] hist = new int[HIST_BINS];
+    private final float[] cdfTable = new float[HIST_BINS];
+    private final float[] emaLut = new float[HIST_BINS];
     private boolean hasNormHistory = false;
     private float emaFar = 0.0f;
     private float emaSpan = 1.0f;
@@ -134,8 +136,9 @@ final class GtaDepthEnhancer {
             }
         }
         final float targetSpan = Math.max(p95 - farRef, 1e-3f);
+        final boolean isCut = !hasNormHistory || Math.abs(p50 - prevMed) > 2.2f * Math.max(emaSpan, 1e-4f);
 
-        if (!hasNormHistory || Math.abs(p50 - prevMed) > 2.2f * Math.max(emaSpan, 1e-4f)) {
+        if (isCut) {
             emaFar = farRef;
             emaSpan = targetSpan;
             prevMed = p50;
@@ -146,13 +149,48 @@ final class GtaDepthEnhancer {
             prevMed = p50;
         }
 
+        // Build cumulative histogram CDF over [minV..maxV] so skewed 1/Z outdoor scenes spread
+        // midground trees/cars/buildings across stereo volume instead of bunching near the sky.
+        final float invHistCount = 1.0f / Math.max(histCount, 1);
+        int running = 0;
+        for (int i = 0; i < HIST_BINS; i++) {
+            final int c = hist[i];
+            cdfTable[i] = (running + 0.5f * c) * invHistCount;
+            running += c;
+        }
+        final float cdfLow = sampleCdfAtRaw(farRef, minV, invRange);
+        final float cdfHigh = Math.max(cdfLow + 0.10f, sampleCdfAtRaw(farRef + targetSpan, minV, invRange));
+        final float invCdfSpan = 1.0f / (cdfHigh - cdfLow);
+
+        for (int i = 0; i < HIST_BINS; i++) {
+            final float t = i / (float) (HIST_BINS - 1);
+            final float rawAtT = emaFar + t * emaSpan;
+            final float cdfNorm = clamp((sampleCdfAtRaw(rawAtT, minV, invRange) - cdfLow) * invCdfSpan, 0.0f, 1.0f);
+            final float skyAnchor = smoothstep(0.0f, 0.08f, t);
+            float shaped = 0.48f * t + 0.52f * cdfNorm * skyAnchor;
+            shaped = (float) Math.pow(clamp(shaped, 0.0f, 1.0f), 0.84);
+            if (isCut) {
+                emaLut[i] = shaped;
+            } else {
+                emaLut[i] = emaLut[i] * (1.0f - NORM_EMA_ALPHA) + shaped * NORM_EMA_ALPHA;
+            }
+        }
+
         final float invSpan = 1.0f / Math.max(emaSpan, 1e-3f);
+        final float lutScale = HIST_BINS - 1;
         for (int row = 0; row < h; row++) {
             final int srcRowOff = row * w;
             final int dstRowOff = (h - 1 - row) * w;
             for (int col = 0; col < w; col++) {
                 final float raw = rawTopDown[srcRowOff + col];
-                final float d = Float.isFinite(raw) ? clamp((raw - emaFar) * invSpan, 0.0f, 1.0f) : 0.5f;
+                float d = 0.45f;
+                if (Float.isFinite(raw)) {
+                    final float t = clamp((raw - emaFar) * invSpan, 0.0f, 1.0f) * lutScale;
+                    final int idx0 = Math.min(HIST_BINS - 1, (int) t);
+                    final int idx1 = Math.min(HIST_BINS - 1, idx0 + 1);
+                    final float frac = t - idx0;
+                    d = clamp(emaLut[idx0] + (emaLut[idx1] - emaLut[idx0]) * frac, 0.0f, 1.0f);
+                }
                 final int dstIdx = dstRowOff + col;
                 if (outBottomUpHalf != null) {
                     outBottomUpHalf[dstIdx] = floatToHalf(d);
@@ -162,6 +200,13 @@ final class GtaDepthEnhancer {
                 }
             }
         }
+    }
+
+    private float sampleCdfAtRaw(float rawVal, float minV, float invRange) {
+        final float fBin = clamp((rawVal - minV) * invRange, 0.0f, HIST_BINS - 1.0f);
+        final int b0 = (int) fBin;
+        final int b1 = Math.min(HIST_BINS - 1, b0 + 1);
+        return cdfTable[b0] + (cdfTable[b1] - cdfTable[b0]) * (fBin - b0);
     }
 
     private float quantileFromHist(float minV, float rawRange, int total, float q) {
@@ -206,7 +251,7 @@ final class GtaDepthEnhancer {
                 strengthPct,
                 SpatialDisplayBridge.MIN_DEPTH_STRENGTH_PCT,
                 SpatialDisplayBridge.MAX_DEPTH_STRENGTH_PCT);
-        p.maxDisparityUv = 0.004f + (clampedStrength / 100.0f) * 0.024f;
+        p.maxDisparityUv = 0.005f + (clampedStrength / 100.0f) * 0.017f;
         p.convergenceDepth = DEFAULT_CONVERGENCE_DEPTH;
 
         // Forward motion in CaptureGlRenderer (prevUv - currUv) produces negative radial divergence.
@@ -331,7 +376,7 @@ final class GtaDepthEnhancer {
             float hudWeight,
             float maxDispUv,
             float convDepth) {
-        final float edgeFade = smoothstep(0.0f, 0.035f, outUvX) * smoothstep(1.0f, 0.965f, outUvX);
+        final float edgeFade = smoothstep(0.0f, 0.08f, outUvX) * smoothstep(1.0f, 0.92f, outUvX);
         float p = depth01 - convDepth;
         if (p > 0.0f) {
             p *= edgeFade;
