@@ -109,6 +109,29 @@ final class ZipDepthPredictor {
     }
 
     /**
+     * Copies an OpenGL bottom-up {@code 320x192 RGB8} byte array into staging memory and wakes
+     * the ONNX inference thread if idle.
+     */
+    boolean trySubmitBottomUpRgbBytes(byte[] rgbSrc, int offset, int length) {
+        if (rgbSrc == null || offset < 0 || length < PIXEL_COUNT * 3 || offset + length > rgbSrc.length) {
+            return false;
+        }
+        if (!isReadyForFrame()) return false;
+        synchronized (jobLock) {
+            if (closed.get() || workerBusy || hasPendingInput) return false;
+            for (int i = 0, s = offset, d = 0; i < PIXEL_COUNT; i++, s += 3, d += 4) {
+                rgbaBottomUp[d] = rgbSrc[s];
+                rgbaBottomUp[d + 1] = rgbSrc[s + 1];
+                rgbaBottomUp[d + 2] = rgbSrc[s + 2];
+                rgbaBottomUp[d + 3] = (byte) 0xFF;
+            }
+            hasPendingInput = true;
+            jobLock.notifyAll();
+            return true;
+        }
+    }
+
+    /**
      * Returns the latest normalized OpenGL bottom-up depth buffer if a new inference result has
      * arrived since the last poll, or {@code null} if nothing new is ready.
      */
@@ -120,6 +143,23 @@ final class ZipDepthPredictor {
             final ByteBuffer buf = preferHalf16 ? halfOutBufs[publishedSlot] : u8OutBufs[publishedSlot];
             buf.position(0);
             return buf;
+        }
+    }
+
+    /**
+     * Copies the latest normalized OpenGL bottom-up {@code U8} depth map into {@code out} when
+     * a new inference result has arrived since the last poll.
+     */
+    boolean pollLatestDepthU8Bytes(byte[] out) {
+        if (out == null || out.length < PIXEL_COUNT || !hasValidPrediction) return false;
+        synchronized (outLock) {
+            if (publishedSeq == lastPolledSeq) return false;
+            lastPolledSeq = publishedSeq;
+            final ByteBuffer buf = u8OutBufs[publishedSlot];
+            buf.position(0);
+            buf.get(out, 0, PIXEL_COUNT);
+            buf.position(0);
+            return true;
         }
     }
 

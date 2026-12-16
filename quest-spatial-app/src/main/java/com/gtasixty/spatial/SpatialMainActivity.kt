@@ -140,6 +140,7 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
     private var appliedWidthMeters = -1f
     private var appliedRadiusMeters = 0f
     private var appliedPanelScale = -1
+    private var appliedMainPanelStereo = false
     private val defaultGrabHandleColor: Vector4 by lazy { IsdkPanelGrabHandle().color }
     private var currentSettings = SpatialDisplayBridge.DisplaySettings()
     private var anchorCenter = Vector3(0f, 1.35f, 2.2f)
@@ -756,6 +757,17 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         Log.i(TAG, "StereoMode.LeftRight panel visible=$visible")
     }
 
+    override fun onMainPanelStereoChanged(stereoLeftRight: Boolean) {
+        if (!sceneReady || appliedMainPanelStereo == stereoLeftRight) return
+        appliedMainPanelStereo = stereoLeftRight
+        val inRoom = isJimmysRoomActive()
+        val w = if (inRoom) JIMMYS_ROOM_TV_WIDTH_M else currentSettings.widthMeters
+        val curve = if (inRoom) 0 else currentSettings.curvePct
+        val scale = currentSettings.panelScale
+        reshapePanelNow(w, curve, scale, shapeChanged = true, scaleChanged = false)
+        Log.i(TAG, "Main panel stereoMode=${if (stereoLeftRight) "LeftRight" else "None"}")
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if ((event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
             GamepadVisualState.onKeyEvent(event)
@@ -783,6 +795,7 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         }
         handleObserverHandle = null
         SpatialDisplayBridge.setStereoVideoSurface(null)
+        appliedMainPanelStereo = false
         try {
             stereoVideoEntity?.destroy()
         } catch (_: Throwable) {}
@@ -797,7 +810,12 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
         super.onDestroy()
     }
 
-    private fun buildPanelConfigOptions(widthM: Float, curvePct: Int, panelScale: Int): PanelConfigOptions {
+    private fun buildPanelConfigOptions(
+        widthM: Float,
+        curvePct: Int,
+        panelScale: Int,
+        stereoLeftRight: Boolean = appliedMainPanelStereo
+    ): PanelConfigOptions {
         val heightM = widthM / SpatialDisplayBridge.ASPECT_RATIO
         val pxW = SpatialDisplayBridge.panelPxW(panelScale)
         val pxH = SpatialDisplayBridge.panelPxH(panelScale)
@@ -823,6 +841,7 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
             layoutWidthInPx = pxW
             layoutHeightInPx = pxH
             layoutDpi = dpi
+            stereoMode = if (stereoLeftRight) StereoMode.LeftRight else StereoMode.None
             alphaMode = AlphaMode.OPAQUE
             mips = 1 // Keep strictly = 1 for zero-copy AndroidSurfaceSwapchain!
             enableLayer = true

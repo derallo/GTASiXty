@@ -139,6 +139,27 @@ public class ZipDepthGtaTest {
         assertEquals(0.0f, stdP.playerWeight, 1e-6f);
         assertEquals(0.0f, stdP.fwdMotionWeight, 1e-6f);
         assertEquals(0.0f, stdP.groundWeight, 1e-6f);
+        // Direct-mode optical-flow scale (maxUv = 0.08f) must also classify GTA driving cleanly.
+        byte[] directDrivingFlow = encodeFlowGrid(w, h, 0.08f, (u, v) -> {
+            if (v >= 0.08f && v <= 0.36f && Math.abs(u - 0.5f) < 0.17f) {
+                return new float[]{0.0f, 0.0f, 0.95f};
+            }
+            if (v < 0.34f && Math.abs(u - 0.5f) > 0.22f) {
+                return new float[]{0.03f * (u < 0.5f ? 1f : -1f), 0.025f, 0.95f};
+            }
+            return new float[]{-0.03f * (u - 0.5f), -0.03f * (v - 0.5f), 0.9f};
+        });
+        GtaDepthEnhancer directEnhancer = new GtaDepthEnhancer();
+        GtaDepthEnhancer.FrameParams directDriveP = null;
+        for (int i = 0; i < 20; i++) {
+            directDriveP = directEnhancer.analyzeGtaFrame(
+                    SpatialDisplayBridge.ZIP_DEPTH_GTA, 70,
+                    -0.025f, 0.005f, -0.03f, -0.03f,
+                    directDrivingFlow, w, h, 0.08f);
+        }
+        assertNotNull(directDriveP);
+        assertTrue("Direct maxUv=0.08 GTA driving should boost carWeight", directDriveP.carWeight > 0.80f);
+        assertTrue("Direct maxUv=0.08 steering right should shift FOE right", directDriveP.foeX > 0.5f);
     }
 
     @Test

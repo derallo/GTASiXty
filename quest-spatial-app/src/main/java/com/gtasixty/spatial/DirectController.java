@@ -16,6 +16,7 @@ import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.util.Base64;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Choreographer;
@@ -40,6 +41,8 @@ import com.gtasixty.spatial.voice.JimmyVoiceModule;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -91,22 +94,45 @@ final class DirectController {
     private Button startStopBtn;
     private Button enhanceBtn;
     private Button lookBtn;
+    private Button zipDepthBtn;
     private Button hzBtn;
     private Button padBtn;
     private Button updateBtn;
     private CheckBox autoHideCheck;
     private boolean syncingAutoHideCheck = false;
     private String availableUpdateVersion = "";
+
+    private final Object depthLock = new Object();
+    private ZipDepthPredictor depthPredictor;
+    private final GtaDepthEnhancer depthEnhancer = new GtaDepthEnhancer();
+    private final GlobalMotionEstimator depthMotionEstimator = new GlobalMotionEstimator();
+    private final byte[] depthU8Scratch = new byte[ZipDepthPredictor.MODEL_W * ZipDepthPredictor.MODEL_H];
+    private final byte[] depthRespBuf = new byte[52 + ZipDepthPredictor.MODEL_W * ZipDepthPredictor.MODEL_H];
+
+    private final SpatialDisplayBridge.DirectStereoListener directStereoListener =
+            active -> runOnUi(() -> pushStereoOutputToJs(active));
+
     private final SpatialDisplayBridge.UiListener spatialUiListener = settings -> {
-        if (settings == null || autoHideCheck == null) return;
-        syncingAutoHideCheck = true;
-        try {
-            if (autoHideCheck.isChecked() != settings.autoHideMenuOnController) {
-                autoHideCheck.setChecked(settings.autoHideMenuOnController);
+        if (settings == null) return;
+        if (autoHideCheck != null) {
+            syncingAutoHideCheck = true;
+            try {
+                if (autoHideCheck.isChecked() != settings.autoHideMenuOnController) {
+                    autoHideCheck.setChecked(settings.autoHideMenuOnController);
+                }
+            } finally {
+                syncingAutoHideCheck = false;
             }
-        } finally {
-            syncingAutoHideCheck = false;
         }
+        if (zipDepthBtn != null) {
+            final boolean on = settings.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+            zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthShortLabel(settings.zipDepthMode));
+            zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
+        }
+        if (settings.zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+            closeDepthPredictor();
+        }
+        pushZipDepthToJs(settings);
     };
 
     private volatile boolean visible;
@@ -153,6 +179,7 @@ final class DirectController {
                     return;
                 }
                 bar.setVisibility(View.GONE);
+                notifyMainOverlayChanged();
             }
         }
     };
@@ -198,6 +225,16 @@ final class DirectController {
         return streaming;
     }
 
+    boolean isHudVisible() {
+        return visible && (dialogOpen || (bar != null && bar.getVisibility() == View.VISIBLE));
+    }
+
+    private void notifyMainOverlayChanged() {
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).syncMenuOverlayOpen();
+        }
+    }
+
     boolean isSignedIn() {
         return xbox.signedIn();
     }
@@ -205,6 +242,7 @@ final class DirectController {
     void hideHud() {
         handler.removeCallbacks(autoHideHudTick);
         if (bar != null) bar.setVisibility(View.GONE);
+        notifyMainOverlayChanged();
     }
 
     void setAvailableUpdateBadge(String versionName) {
@@ -220,14 +258,21 @@ final class DirectController {
         visible = true;
         stopped = false;
         SpatialDisplayBridge.addUiListener(spatialUiListener);
+        SpatialDisplayBridge.addDirectStereoListener(directStereoListener);
         refreshLocalPad("show");
         webView.setVisibility(View.VISIBLE);
         bar.setVisibility(View.VISIBLE);
+        notifyMainOverlayChanged();
         applyRefreshRate();
         if (!pageLoaded) {
             webView.loadUrl(PAGE);
         } else {
-            webView.evaluateJavascript("GTA60Direct.setEnhance(" + enhanceMode + ");GTA60Direct.setLook(" + lookMode + ")", null);
+            final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
+            webView.evaluateJavascript(
+                    "GTA60Direct.setEnhance(" + enhanceMode + ");GTA60Direct.setLook(" + lookMode
+                            + ");GTA60Direct.setZipDepth(" + ds.zipDepthMode + "," + ds.zipDepthStrengthPct
+                            + ");GTA60Direct.setStereoOutput(" + SpatialDisplayBridge.isDirectStereoActive() + ")",
+                    null);
         }
         updateButtons();
         if (xbox.signedIn()) {
@@ -246,10 +291,14 @@ final class DirectController {
         if (!visible) return;
         visible = false;
         SpatialDisplayBridge.removeUiListener(spatialUiListener);
+        SpatialDisplayBridge.removeDirectStereoListener(directStereoListener);
+        SpatialDisplayBridge.setDirectStereoCapable(false);
+        closeDepthPredictor();
         handler.removeCallbacks(autoHideHudTick);
         stop();
         if (webView != null) webView.setVisibility(View.GONE);
         if (bar != null) bar.setVisibility(View.GONE);
+        notifyMainOverlayChanged();
     }
 
     private void autoDiscoverConsole() {
@@ -308,6 +357,9 @@ final class DirectController {
 
     void destroy() {
         SpatialDisplayBridge.removeUiListener(spatialUiListener);
+        SpatialDisplayBridge.removeDirectStereoListener(directStereoListener);
+        SpatialDisplayBridge.setDirectStereoCapable(false);
+        closeDepthPredictor();
         handler.removeCallbacks(autoHideHudTick);
         visible = false;
         if (inputManager != null) {
@@ -371,10 +423,35 @@ final class DirectController {
         if (streaming) scheduleAutoHideHud(8000);
     }
 
+    private void pushZipDepthToJs(SpatialDisplayBridge.DisplaySettings s) {
+        if (s == null || webView == null || !pageLoaded) return;
+        webView.evaluateJavascript(
+                "GTA60Direct.setZipDepth(" + s.zipDepthMode + "," + s.zipDepthStrengthPct + ")", null);
+    }
+
+    private void pushStereoOutputToJs(boolean active) {
+        if (webView == null || !pageLoaded) return;
+        webView.evaluateJavascript("GTA60Direct.setStereoOutput(" + active + ")", null);
+    }
+
+    private void closeDepthPredictor() {
+        final ZipDepthPredictor p;
+        synchronized (depthLock) {
+            p = depthPredictor;
+            depthPredictor = null;
+            depthEnhancer.reset();
+            depthMotionEstimator.reset();
+        }
+        if (p != null) {
+            p.close();
+        }
+    }
+
     void toggleHud() {
         if (!visible || bar == null) return;
         final boolean show = bar.getVisibility() != View.VISIBLE;
         bar.setVisibility(show ? View.VISIBLE : View.GONE);
+        notifyMainOverlayChanged();
         if (show) {
             if (activity instanceof MainActivity) {
                 ((MainActivity) activity).notifyMenuOpenedOrInteracted();
@@ -571,6 +648,8 @@ final class DirectController {
         sessionId = "";
         streaming = false;
         pageStreaming = false;
+        SpatialDisplayBridge.setDirectStereoCapable(false);
+        closeDepthPredictor();
         busy.set(false);
         handler.removeCallbacks(keepaliveTick);
         handler.removeCallbacks(autoHideHudTick);
@@ -611,6 +690,7 @@ final class DirectController {
         runOnUi(() -> {
             if (!visible) return;
             if (bar != null) bar.setVisibility(View.VISIBLE);
+            notifyMainOverlayChanged();
             updateButtons();
             setStatus("XRemote: idle");
         });
@@ -747,7 +827,12 @@ final class DirectController {
             @Override
             public void onPageFinished(WebView view, String url) {
                 pageLoaded = true;
-                view.evaluateJavascript("GTA60Direct.setEnhance(" + enhanceMode + ");GTA60Direct.setLook(" + lookMode + ")", null);
+                final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
+                view.evaluateJavascript(
+                        "GTA60Direct.setEnhance(" + enhanceMode + ");GTA60Direct.setLook(" + lookMode
+                                + ");GTA60Direct.setZipDepth(" + ds.zipDepthMode + "," + ds.zipDepthStrengthPct
+                                + ");GTA60Direct.setStereoOutput(" + SpatialDisplayBridge.isDirectStereoActive() + ")",
+                        null);
                 if (startWhenReady && streaming) {
                     startWhenReady = false;
                     view.evaluateJavascript(startJs(), null);
@@ -904,6 +989,23 @@ final class DirectController {
         hoverHints.attach(lookBtn,
                 "Look: Cycle color presets \u2014 Normal, Vivid (punchy contrast), or Night (brighter dark areas).");
         row2.addView(lookBtn);
+
+        final SpatialDisplayBridge.DisplaySettings initDisplay = SpatialDisplayBridge.getSettings();
+        zipDepthBtn = button(
+                "3D: " + SpatialDisplayBridge.zipDepthShortLabel(initDisplay.zipDepthMode),
+                initDisplay.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF ? "#0284C7" : "#1E293B",
+                v -> {
+                    final SpatialDisplayBridge.DisplaySettings cur = SpatialDisplayBridge.getSettings();
+                    cur.zipDepthMode = (cur.zipDepthMode + 1) % SpatialDisplayBridge.ZIP_DEPTH_MODE_COUNT;
+                    SpatialDisplayBridge.applyFromUi(activity, cur);
+                    setStatus("ZipDepth 3D: " + SpatialDisplayBridge.zipDepthModeLabel(cur.zipDepthMode)
+                            + (cur.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                                    ? " (hide menu to view in 3D)" : ""));
+                    if (streaming) scheduleAutoHideHud(4000);
+                });
+        hoverHints.attach(zipDepthBtn,
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA / Standard). Hide menu to view in 3D.");
+        row2.addView(zipDepthBtn);
 
         hzBtn = button(refreshHz + " Hz", "#1E293B", v -> {
             refreshHz = (refreshHz == 120) ? 90 : 120;
@@ -1137,6 +1239,12 @@ final class DirectController {
             enhanceBtn.setText("Enhance: " + CaptureProtocolHelper.simpleDirectEnhanceLabel(enhanceMode));
         }
         if (lookBtn != null) lookBtn.setText(LOOK_LABELS[lookMode]);
+        if (zipDepthBtn != null) {
+            final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
+            final boolean on = ds.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+            zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthShortLabel(ds.zipDepthMode));
+            zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
+        }
         if (hzBtn != null) hzBtn.setText(refreshHz + " Hz");
         if (autoHideCheck != null && !syncingAutoHideCheck) {
             syncingAutoHideCheck = true;
@@ -1158,6 +1266,7 @@ final class DirectController {
         handler.removeCallbacks(autoHideHudTick);
         runOnUi(() -> {
             if (bar != null) bar.setVisibility(View.VISIBLE);
+            notifyMainOverlayChanged();
             setStatus(message);
             Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
         });
@@ -1171,6 +1280,8 @@ final class DirectController {
         sessionGeneration++;
         streaming = false;
         pageStreaming = false;
+        SpatialDisplayBridge.setDirectStereoCapable(false);
+        closeDepthPredictor();
         busy.set(false);
         handler.removeCallbacks(keepaliveTick);
         handler.removeCallbacks(autoHideHudTick);
@@ -1181,6 +1292,7 @@ final class DirectController {
         runOnUi(() -> {
             if (webView != null) webView.evaluateJavascript("GTA60Direct.stop()", null);
             if (bar != null) bar.setVisibility(View.VISIBLE);
+            notifyMainOverlayChanged();
             updateButtons();
             fail(message);
         });
@@ -1199,9 +1311,13 @@ final class DirectController {
                 break;
             }
         }
+        final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
         return "GTA60Direct.start({localIp:" + JSONObject.quote(ip)
                 + ",enhance:" + enhanceMode
                 + ",look:" + lookMode
+                + ",zipDepth:" + ds.zipDepthMode
+                + ",zipDepthStrength:" + ds.zipDepthStrengthPct
+                + ",stereoOutput:" + SpatialDisplayBridge.isDirectStereoActive()
                 + ",padPresent:" + localPadPresent
                 + ",displayHz:" + refreshHz + "})";
     }
@@ -1267,11 +1383,14 @@ final class DirectController {
                 pageStreaming = true;
                 handler.removeCallbacks(startWatchdog);
                 runOnUi(() -> {
+                    SpatialDisplayBridge.setDirectStereoCapable(visible && pageStreaming);
                     updateButtons();
                     setStatus("Xbox Direct: streaming (" + CaptureProtocolHelper.simpleDirectEnhanceLabel(enhanceMode) + ", " + LOOK_LABELS[lookMode] + ", " + refreshHz + " Hz)");
                     handler.removeCallbacks(keepaliveTick);
                     handler.postDelayed(keepaliveTick, 30000);
-                    scheduleAutoHideHud(5000);
+                    final long hideMs = SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                            ? 4000L : 5000L;
+                    scheduleAutoHideHud(hideMs);
                     // The handshake announced pad 0. Tell the page whether a real controller is
                     // attached here (it only triggers a re-announce, never a removal).
                     refreshLocalPad("streaming");
@@ -1328,9 +1447,12 @@ final class DirectController {
                 }
             } else if ("streaming".equals(state)) {
                 runOnUi(() -> {
+                    SpatialDisplayBridge.setDirectStereoCapable(visible && pageStreaming);
                     setStatus("Xbox Direct: streaming (" + CaptureProtocolHelper.simpleDirectEnhanceLabel(enhanceMode) + ", " + LOOK_LABELS[lookMode] + ", " + refreshHz + " Hz)");
                     updateButtons();
-                    scheduleAutoHideHud(5000);
+                    final long hideMs = SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                            ? 4000L : 5000L;
+                    scheduleAutoHideHud(hideMs);
                 });
             } else if ("padIdle".equals(state) || "padReleased".equals(state)) {
                 runOnUi(() -> {
@@ -1355,6 +1477,8 @@ final class DirectController {
             final int generation = ++sessionGeneration;
             sessionId = "";
             pageStreaming = false;
+            SpatialDisplayBridge.setDirectStereoCapable(false);
+            closeDepthPredictor();
             handler.removeCallbacks(startWatchdog);
             handler.removeCallbacks(autoHideHudTick);
             stopSessionAsync(id);
@@ -1385,6 +1509,67 @@ final class DirectController {
                 updateButtons();
                 fail(message == null ? "XRemote stream error" : message);
             });
+        }
+
+        /**
+         * Exchanges a bottom-up 320x192 RGB8 frame + optional 32x18 optical-flow grid from
+         * direct.js for GTA camera/depth weights and any newly finished U8 depth map.
+         */
+        @JavascriptInterface
+        public String exchangeDepth(String rgbB64, String flowB64, int mode, int strengthPct) {
+            if (mode == SpatialDisplayBridge.ZIP_DEPTH_OFF || !pageStreaming) {
+                return "";
+            }
+            try {
+                synchronized (depthLock) {
+                    if (depthPredictor == null) {
+                        depthPredictor = new ZipDepthPredictor(activity);
+                    }
+                    if (rgbB64 != null && !rgbB64.isEmpty()) {
+                        final byte[] rgb = Base64.decode(rgbB64, Base64.NO_WRAP);
+                        depthPredictor.trySubmitBottomUpRgbBytes(rgb, 0, rgb.length);
+                    }
+                    byte[] flow = null;
+                    float gmTx = 0.0f;
+                    float gmTy = 0.0f;
+                    float gmSx = 0.0f;
+                    float gmSy = 0.0f;
+                    if (flowB64 != null && !flowB64.isEmpty()) {
+                        flow = Base64.decode(flowB64, Base64.NO_WRAP);
+                        if (depthMotionEstimator.estimate(flow, 32, 18, 0.08f)) {
+                            gmTx = depthMotionEstimator.getTx();
+                            gmTy = depthMotionEstimator.getTy();
+                            gmSx = depthMotionEstimator.getSx();
+                            gmSy = depthMotionEstimator.getSy();
+                        }
+                    }
+                    final GtaDepthEnhancer.FrameParams p = depthEnhancer.analyzeGtaFrame(
+                            mode, strengthPct, gmTx, gmTy, gmSx, gmSy, flow, 32, 18, 0.08f);
+                    final boolean hasNewDepth = depthPredictor.pollLatestDepthU8Bytes(depthU8Scratch);
+                    final ByteBuffer bb = ByteBuffer.wrap(depthRespBuf, 0, 52).order(ByteOrder.LITTLE_ENDIAN);
+                    bb.putFloat(p.carWeight);
+                    bb.putFloat(p.playerWeight);
+                    bb.putFloat(p.fwdMotionWeight);
+                    bb.putFloat(p.groundWeight);
+                    bb.putFloat(p.foeX);
+                    bb.putFloat(p.horizonV);
+                    bb.putFloat(p.steerShiftX);
+                    bb.putFloat(p.fwdExpansion);
+                    bb.putFloat(p.maxDisparityUv);
+                    bb.putFloat(p.convergenceDepth);
+                    bb.putFloat(gmTx);
+                    bb.putFloat(gmTy);
+                    bb.putFloat(hasNewDepth ? 1.0f : 0.0f);
+                    if (hasNewDepth) {
+                        System.arraycopy(depthU8Scratch, 0, depthRespBuf, 52, depthU8Scratch.length);
+                        return Base64.encodeToString(depthRespBuf, 0, 52 + depthU8Scratch.length, Base64.NO_WRAP);
+                    }
+                    return Base64.encodeToString(depthRespBuf, 0, 52, Base64.NO_WRAP);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "exchangeDepth failed: " + t.getMessage());
+                return "";
+            }
         }
 
         /**

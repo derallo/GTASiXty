@@ -185,6 +185,55 @@
   var lastMad = 0;
   var fgActiveGate = false;
 
+  // ZipDepth 3D Stereo state (0=Off, 1=GTA, 2=Standard)
+  var zipDepthMode = 0;
+  var zipDepthStrength = 50;
+  var stereoOutput = false;
+  var DEPTH_W = 320;
+  var DEPTH_H = 192;
+  var TINY_FLOW_W = 32;
+  var TINY_FLOW_H = 18;
+  var depthResourcesReady = false;
+  var progBlitBottomUp = null;
+  var progFlowTiny = null;
+  var progRcasFbo = null;
+  var progDepthFuse = null;
+  var progStereoDibr = null;
+  var texEnhanced = null;
+  var fboEnhanced = null;
+  var enhancedW = 0;
+  var enhancedH = 0;
+  var texDepthIn = null;
+  var fboDepthIn = null;
+  var texFlowTiny = null;
+  var fboFlowTiny = null;
+  var texZipDepth = null;
+  var texDepthCurr = null;
+  var fboDepthCurr = null;
+  var texDepthPrev = null;
+  var fboDepthPrev = null;
+  var depthPboRing = [null, null];
+  var depthPboFences = [null, null];
+  var depthPboValid = [false, false];
+  var flowPboRing = [null, null];
+  var flowPboValid = [false, false];
+  var depthPboWriteIdx = 0;
+  var lastDepthExchangeMs = 0;
+  var depthValid = false;
+  var depthHasHistory = false;
+  var hasFastFlowLuma = false;
+  var depthRgbaBuf = new Uint8Array(DEPTH_W * DEPTH_H * 4);
+  var depthRgbBuf = new Uint8Array(DEPTH_W * DEPTH_H * 3);
+  var tinyFlowBuf = new Uint8Array(TINY_FLOW_W * TINY_FLOW_H * 4);
+  var depthU8Buf = new Uint8Array(DEPTH_W * DEPTH_H);
+  var depthParams = new Float32Array(13);
+  var B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var B64_LOOKUP = null;
+
+  function useWebGl() {
+    return !glFailed && (enhanceMode !== MODE_OFF || (zipDepthMode !== 0 && stereoOutput));
+  }
+
   function nowMs() { return performance.now(); }
 
   function log(msg) {
@@ -893,6 +942,192 @@
     + '  fragColor = vec4(clamp(pix, 0.0, 1.0), 1.0);\n'
     + '}\n';
 
+  // Pass 5a: Direct copy / bottom-up flip helper for ZipDepth input readback.
+  var FRAG_BLIT = '#version 300 es\n'
+    + 'precision mediump float;\n'
+    + 'in vec2 vUv;\n'
+    + 'uniform sampler2D uTex;\n'
+    + 'out vec4 fragColor;\n'
+    + 'void main() { fragColor = vec4(texture(uTex, vUv).rgb, 1.0); }\n';
+
+  // Pass 5b (32x18): Downsample top-down 320x180 flow into bottom-up GL flow grid (+Y = up)
+  // so GlobalMotionEstimator and GtaDepthEnhancer share exact conventions with CaptureGlRenderer.
+  var FRAG_FLOW_TINY = '#version 300 es\n'
+    + 'precision mediump float;\n'
+    + 'in vec2 vUv;\n'
+    + 'uniform sampler2D uFlowTex;\n'
+    + 'out vec4 fragColor;\n'
+    + 'void main() {\n'
+    + '  vec4 s = texture(uFlowTex, vUv);\n'
+    + '  float c = 128.0 / 255.0;\n'
+    + '  fragColor = vec4(s.r, clamp(2.0 * c - s.g, 0.0, 1.0), s.b, s.a);\n'
+    + '}\n';
+
+  // Pass 5c (320x180): GTA-enhanced ZipDepth fusion (top-down UV space matching texLumaHi & texFlowPrev).
+  // Samples bottom-up uZipDepthTex via (uvZ.x, 1.0 - uvZ.y) and converts vUv.y/flow.y for GTA cues.
+  var FRAG_DEPTH_FUSE = '#version 300 es\n'
+    + 'precision highp float;\n'
+    + 'in vec2 vUv;\n'
+    + 'uniform sampler2D uZipDepthTex;\n'
+    + 'uniform sampler2D uCurrLuma;\n'
+    + 'uniform sampler2D uFlowTex;\n'
+    + 'uniform sampler2D uPrevDepthTex;\n'
+    + 'uniform sampler2D uCurrColorTex;\n'
+    + 'uniform vec2 uZipTexel;\n'
+    + 'uniform vec2 uLumaTexel;\n'
+    + 'uniform vec4 uGtaWeights;\n'
+    + 'uniform vec4 uFoeAndMotion;\n'
+    + 'uniform vec4 uGlobalMotion;\n'
+    + 'uniform float uHasHistory;\n'
+    + 'out vec4 fragColor;\n'
+    + 'const float MAX_UV = 0.08;\n'
+    + 'vec2 decodeFlow(vec2 r) { return (r - (128.0 / 255.0)) * 2.0 * MAX_UV; }\n'
+    + 'void main() {\n'
+    + '  float vGl = 1.0 - vUv.y;\n'
+    + '  float cLuma = texture(uCurrLuma, vUv).r;\n'
+    + '  float dSum = 0.0;\n'
+    + '  float wSum = 0.0;\n'
+    + '  for (int dy = -1; dy <= 1; dy++) {\n'
+    + '    for (int dx = -1; dx <= 1; dx++) {\n'
+    + '      vec2 uvZ = clamp(vUv + vec2(float(dx), float(dy)) * uZipTexel, vec2(0.002), vec2(0.998));\n'
+    + '      float dz = texture(uZipDepthTex, vec2(uvZ.x, 1.0 - uvZ.y)).r;\n'
+    + '      float nl = texture(uCurrLuma, uvZ).r;\n'
+    + '      float wSp = (dx == 0 && dy == 0) ? 1.0 : ((abs(dx) + abs(dy) == 1) ? 0.65 : 0.40);\n'
+    + '      float wLu = exp(-abs(nl - cLuma) * 14.0);\n'
+    + '      float w = wSp * wLu;\n'
+    + '      dSum += dz * w;\n'
+    + '      wSum += w;\n'
+    + '    }\n'
+    + '  }\n'
+    + '  float dZip = clamp(dSum / max(wSum, 1e-4), 0.0, 1.0);\n'
+    + '  vec4 flowSample = texture(uFlowTex, vUv);\n'
+    + '  vec2 flow = decodeFlow(flowSample.rg);\n'
+    + '  float flowConf = flowSample.a;\n'
+    + '  vec2 flowGl = vec2(flow.x, -flow.y);\n'
+    + '  vec2 pan = uGlobalMotion.xy;\n'
+    + '  vec2 localFlowGl = flowGl - pan;\n'
+    + '  float flowMag = length(flowGl);\n'
+    + '  float localMag = length(localFlowGl);\n'
+    + '  float sceneMove = clamp((uFoeAndMotion.w - 0.003) * 45.0, 0.0, 1.0);\n'
+    + '  float egoStill = smoothstep(0.022, 0.004, flowMag) * smoothstep(0.018, 0.003, localMag);\n'
+    + '  vec2 foe = uFoeAndMotion.xy;\n'
+    + '  vec2 rel = vec2(vUv.x - foe.x, vGl - foe.y);\n'
+    + '  float r2 = dot(rel, rel);\n'
+    + '  float radialInvZ = max(0.0, -dot(localFlowGl, rel) / max(r2, 0.018));\n'
+    + '  float dMotion = clamp(radialInvZ * 3.8, 0.0, 1.0);\n'
+    + '  float motionGate = uGtaWeights.z * sceneMove * smoothstep(0.25, 0.70, flowConf) * smoothstep(0.05, 0.25, length(rel));\n'
+    + '  float skyPin = smoothstep(uFoeAndMotion.y + 0.08, uFoeAndMotion.y + 0.24, vGl);\n'
+    + '  dMotion *= (1.0 - skyPin * 0.85);\n'
+    + '  float belowHorizon = clamp((uFoeAndMotion.y - vGl) / max(uFoeAndMotion.y, 0.25), 0.0, 1.0);\n'
+    + '  float dGroundFloor = pow(belowHorizon, 1.25) * 0.62 * uGtaWeights.w;\n'
+    + '  float carV = clamp((vGl - 0.05) / 0.32, 0.0, 1.0);\n'
+    + '  float carHalfW = mix(0.20, 0.11, carV);\n'
+    + '  float carDx = abs(vUv.x - (0.50 + uFoeAndMotion.z)) / carHalfW;\n'
+    + '  float carDy = abs(vGl - 0.20) / 0.16;\n'
+    + '  float carSpatial = smoothstep(1.15, 0.45, length(vec2(carDx, carDy)));\n'
+    + '  float carZipGate = smoothstep(0.18, 0.42, dZip);\n'
+    + '  float carMask = uGtaWeights.x * carSpatial * mix(0.35, 1.0, egoStill) * mix(0.25, 1.0, carZipGate);\n'
+    + '  float carTargetDepth = mix(0.84, 0.66, carV);\n'
+    + '  float playerV = clamp((vGl - 0.03) / 0.49, 0.0, 1.0);\n'
+    + '  float playerHalfW = mix(0.085, 0.055, playerV);\n'
+    + '  float playerDx = abs(vUv.x - 0.48) / playerHalfW;\n'
+    + '  float playerDy = abs(vGl - 0.26) / 0.24;\n'
+    + '  float playerSpatial = smoothstep(1.10, 0.40, length(vec2(playerDx, playerDy)));\n'
+    + '  float playerZipGate = smoothstep(0.18, 0.42, dZip);\n'
+    + '  float playerMask = uGtaWeights.y * playerSpatial * mix(0.35, 1.0, egoStill) * mix(0.25, 1.0, playerZipGate);\n'
+    + '  float playerTargetDepth = mix(0.86, 0.72, playerV);\n'
+    + '  float d = max(dZip, dGroundFloor);\n'
+    + '  d = mix(d, max(d, dMotion), 0.38 * motionGate);\n'
+    + '  d = mix(d, max(d, carTargetDepth), clamp(carMask, 0.0, 0.78));\n'
+    + '  d = mix(d, max(d, playerTargetDepth), clamp(playerMask, 0.0, 0.78));\n'
+    + '  float hud1 = smoothstep(0.255, 0.235, vUv.x) * smoothstep(0.295, 0.275, vGl);\n'
+    + '  float hud2 = smoothstep(0.755, 0.775, vUv.x) * smoothstep(0.765, 0.785, vGl);\n'
+    + '  float hud3 = smoothstep(0.024, 0.015, abs(vUv.x - 0.5)) * smoothstep(0.036, 0.025, abs(vGl - 0.5));\n'
+    + '  float hMask = clamp(max(hud1, max(hud2, hud3)), 0.0, 1.0);\n'
+    + '  if (vGl > 0.04 && vGl < 0.16 && vUv.x > 0.26 && vUv.x < 0.74 && flowMag < 0.0025) {\n'
+    + '    float lL = texture(uCurrLuma, vUv - vec2(uLumaTexel.x, 0.0)).r;\n'
+    + '    float lR = texture(uCurrLuma, vUv + vec2(uLumaTexel.x, 0.0)).r;\n'
+    + '    float lD = texture(uCurrLuma, vUv - vec2(0.0, uLumaTexel.y)).r;\n'
+    + '    float lU = texture(uCurrLuma, vUv + vec2(0.0, uLumaTexel.y)).r;\n'
+    + '    float edge = abs(lR - lL) + abs(lU - lD);\n'
+    + '    float bright = texture(uCurrColorTex, vUv).g;\n'
+    + '    float subMask = smoothstep(0.18, 0.45, edge) * smoothstep(0.55, 0.85, bright);\n'
+    + '    hMask = max(hMask, subMask);\n'
+    + '  }\n'
+    + '  hMask *= clamp(uGtaWeights.x + uGtaWeights.y + uGtaWeights.z + uGtaWeights.w, 0.0, 1.0);\n'
+    + '  if (uHasHistory > 0.5) {\n'
+    + '    vec2 prevUv = vUv + flow;\n'
+    + '    if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {\n'
+    + '      float prevD = texture(uPrevDepthTex, prevUv).r;\n'
+    + '      float diff = abs(d - prevD);\n'
+    + '      float tW = clamp(0.68 * flowConf * smoothstep(0.32, 0.04, diff), 0.0, 0.68);\n'
+    + '      d = mix(d, prevD, tW);\n'
+    + '    }\n'
+    + '  }\n'
+    + '  fragColor = vec4(clamp(d, 0.0, 1.0), hMask, 0.0, 1.0);\n'
+    + '}\n';
+
+  // Pass 5d: Front-to-back 9-step stereo DIBR pass for StereoMode.LeftRight output.
+  var FRAG_STEREO_DIBR = '#version 300 es\n'
+    + 'precision highp float;\n'
+    + 'in vec2 vUv;\n'
+    + 'uniform sampler2D uEnhancedTex;\n'
+    + 'uniform sampler2D uDepthTex;\n'
+    + 'uniform sampler2D uFlowTex;\n'
+    + 'uniform float uEyeSign;\n'
+    + 'uniform float uMaxDispUv;\n'
+    + 'uniform float uConvDepth;\n'
+    + 'uniform float uSubFrameFlowOff;\n'
+    + 'uniform vec2 uTexelSize;\n'
+    + 'out vec4 fragColor;\n'
+    + 'const float MAX_UV = 0.08;\n'
+    + 'vec2 decodeFlow(vec2 r) { return (r - (128.0 / 255.0)) * 2.0 * MAX_UV; }\n'
+    + 'float sampleAdvectedDepth(vec2 uv) {\n'
+    + '  vec2 adv = uv;\n'
+    + '  if (abs(uSubFrameFlowOff) > 1e-4) {\n'
+    + '    vec4 fl = texture(uFlowTex, uv);\n'
+    + '    adv = clamp(uv + uSubFrameFlowOff * decodeFlow(fl.rg) * fl.a, vec2(0.001), vec2(0.999));\n'
+    + '  }\n'
+    + '  return texture(uDepthTex, adv).r;\n'
+    + '}\n'
+    + 'void main() {\n'
+    + '  if (uMaxDispUv <= 1e-5) {\n'
+    + '    fragColor = vec4(texture(uEnhancedTex, vUv).rgb, 1.0);\n'
+    + '    return;\n'
+    + '  }\n'
+    + '  float edgeFade = smoothstep(0.0, 0.035, vUv.x) * smoothstep(1.0, 0.965, vUv.x);\n'
+    + '  vec2 centerDh = texture(uDepthTex, vUv).rg;\n'
+    + '  float bestWeight = -1.0;\n'
+    + '  float bestU = vUv.x;\n'
+    + '  float minDepth = 1.0;\n'
+    + '  float farU = vUv.x;\n'
+    + '  for (int i = 0; i <= 8; i++) {\n'
+    + '    float frac = (float(i) / 8.0) * 2.0 - 1.0;\n'
+    + '    float testU = clamp(vUv.x + uEyeSign * uMaxDispUv * frac, 0.001, 0.999);\n'
+    + '    float d = sampleAdvectedDepth(vec2(testU, vUv.y));\n'
+    + '    if (d < minDepth) { minDepth = d; farU = testU; }\n'
+    + '    float p = d - uConvDepth;\n'
+    + '    if (p > 0.0) p *= edgeFade;\n'
+    + '    float targetTestU = clamp(vUv.x + uEyeSign * uMaxDispUv * p, 0.001, 0.999);\n'
+    + '    float err = abs(targetTestU - testU) / max(uMaxDispUv * 0.34, 1e-4);\n'
+    + '    float matchW = max(0.0, 1.0 - err) * (0.25 + d * 1.75);\n'
+    + '    if (matchW > bestWeight) { bestWeight = matchW; bestU = testU; }\n'
+    + '  }\n'
+    + '  float centerD = sampleAdvectedDepth(vUv);\n'
+    + '  float centerP = centerD - uConvDepth;\n'
+    + '  if (centerP > 0.0) centerP *= edgeFade;\n'
+    + '  float centerWarpU = clamp(vUv.x + uEyeSign * uMaxDispUv * centerP, 0.001, 0.999);\n'
+    + '  float chosenU = (bestWeight < 0.12 && bestWeight >= 0.0) ? farU : bestU;\n'
+    + '  chosenU = mix(chosenU, centerWarpU, step(bestWeight, 0.001));\n'
+    + '  float sampleU = mix(chosenU, vUv.x, clamp(centerDh.g, 0.0, 1.0));\n'
+    + '  vec3 c = texture(uEnhancedTex, vec2(sampleU, vUv.y)).rgb;\n'
+    + '  if (centerDh.g < 0.25 && abs(chosenU - centerWarpU) > uTexelSize.x * 2.5) {\n'
+    + '    vec3 bg = texture(uEnhancedTex, vec2(farU, vUv.y)).rgb;\n'
+    + '    c = mix(c, bg, 0.35 * (1.0 - centerDh.g * 4.0));\n'
+    + '  }\n'
+    + '  fragColor = vec4(c, 1.0);\n'
+    + '}\n';
+
   function compileShader(type, src) {
     var s = gl.createShader(type);
     gl.shaderSource(s, src);
@@ -964,13 +1199,193 @@
     }
   }
 
+  function releaseDepthResources() {
+    if (gl) {
+      var delT = [texEnhanced, texDepthIn, texFlowTiny, texZipDepth, texDepthCurr, texDepthPrev];
+      for (var i = 0; i < delT.length; i++) {
+        if (delT[i]) { try { gl.deleteTexture(delT[i]); } catch (e) {} }
+      }
+      var delF = [fboEnhanced, fboDepthIn, fboFlowTiny, fboDepthCurr, fboDepthPrev];
+      for (var j = 0; j < delF.length; j++) {
+        if (delF[j]) { try { gl.deleteFramebuffer(delF[j]); } catch (e) {} }
+      }
+      for (var k = 0; k < 2; k++) {
+        if (depthPboRing[k]) { try { gl.deleteBuffer(depthPboRing[k]); } catch (e) {} }
+        if (flowPboRing[k]) { try { gl.deleteBuffer(flowPboRing[k]); } catch (e) {} }
+        if (depthPboFences[k]) { try { gl.deleteSync(depthPboFences[k]); } catch (e) {} }
+        depthPboRing[k] = null;
+        flowPboRing[k] = null;
+        depthPboFences[k] = null;
+        depthPboValid[k] = false;
+        flowPboValid[k] = false;
+      }
+    }
+    texEnhanced = null; fboEnhanced = null; enhancedW = 0; enhancedH = 0;
+    texDepthIn = null; fboDepthIn = null;
+    texFlowTiny = null; fboFlowTiny = null;
+    texZipDepth = null;
+    texDepthCurr = null; fboDepthCurr = null;
+    texDepthPrev = null; fboDepthPrev = null;
+    progBlitBottomUp = null; progFlowTiny = null; progRcasFbo = null; progDepthFuse = null; progStereoDibr = null;
+    depthResourcesReady = false;
+    depthValid = false;
+    depthHasHistory = false;
+    depthPboWriteIdx = 0;
+  }
+
+  function ensureDepthResources() {
+    if (!gl || !canvasW || !canvasH) return false;
+    if (!depthResourcesReady) {
+      progBlitBottomUp = { prog: linkProgram(VERT_CANVAS, FRAG_BLIT) };
+      progBlitBottomUp.uTex = gl.getUniformLocation(progBlitBottomUp.prog, 'uTex');
+
+      progFlowTiny = { prog: linkProgram(VERT_CANVAS, FRAG_FLOW_TINY) };
+      progFlowTiny.uFlowTex = gl.getUniformLocation(progFlowTiny.prog, 'uFlowTex');
+
+      progRcasFbo = { prog: linkProgram(VERT_FBO, FRAG_RCAS) };
+      progRcasFbo.uInputTex = gl.getUniformLocation(progRcasFbo.prog, 'uInputTex');
+      progRcasFbo.uTexelSize = gl.getUniformLocation(progRcasFbo.prog, 'uTexelSize');
+      progRcasFbo.uSharpness = gl.getUniformLocation(progRcasFbo.prog, 'uSharpness');
+      progRcasFbo.uSuperRes = gl.getUniformLocation(progRcasFbo.prog, 'uSuperRes');
+      progRcasFbo.uLookMode = gl.getUniformLocation(progRcasFbo.prog, 'uLookMode');
+
+      progDepthFuse = { prog: linkProgram(VERT_FBO, FRAG_DEPTH_FUSE) };
+      progDepthFuse.uZipDepthTex = gl.getUniformLocation(progDepthFuse.prog, 'uZipDepthTex');
+      progDepthFuse.uCurrLuma = gl.getUniformLocation(progDepthFuse.prog, 'uCurrLuma');
+      progDepthFuse.uFlowTex = gl.getUniformLocation(progDepthFuse.prog, 'uFlowTex');
+      progDepthFuse.uPrevDepthTex = gl.getUniformLocation(progDepthFuse.prog, 'uPrevDepthTex');
+      progDepthFuse.uCurrColorTex = gl.getUniformLocation(progDepthFuse.prog, 'uCurrColorTex');
+      progDepthFuse.uZipTexel = gl.getUniformLocation(progDepthFuse.prog, 'uZipTexel');
+      progDepthFuse.uLumaTexel = gl.getUniformLocation(progDepthFuse.prog, 'uLumaTexel');
+      progDepthFuse.uGtaWeights = gl.getUniformLocation(progDepthFuse.prog, 'uGtaWeights');
+      progDepthFuse.uFoeAndMotion = gl.getUniformLocation(progDepthFuse.prog, 'uFoeAndMotion');
+      progDepthFuse.uGlobalMotion = gl.getUniformLocation(progDepthFuse.prog, 'uGlobalMotion');
+      progDepthFuse.uHasHistory = gl.getUniformLocation(progDepthFuse.prog, 'uHasHistory');
+
+      progStereoDibr = { prog: linkProgram(VERT_CANVAS, FRAG_STEREO_DIBR) };
+      progStereoDibr.uEnhancedTex = gl.getUniformLocation(progStereoDibr.prog, 'uEnhancedTex');
+      progStereoDibr.uDepthTex = gl.getUniformLocation(progStereoDibr.prog, 'uDepthTex');
+      progStereoDibr.uFlowTex = gl.getUniformLocation(progStereoDibr.prog, 'uFlowTex');
+      progStereoDibr.uEyeSign = gl.getUniformLocation(progStereoDibr.prog, 'uEyeSign');
+      progStereoDibr.uMaxDispUv = gl.getUniformLocation(progStereoDibr.prog, 'uMaxDispUv');
+      progStereoDibr.uConvDepth = gl.getUniformLocation(progStereoDibr.prog, 'uConvDepth');
+      progStereoDibr.uSubFrameFlowOff = gl.getUniformLocation(progStereoDibr.prog, 'uSubFrameFlowOff');
+      progStereoDibr.uTexelSize = gl.getUniformLocation(progStereoDibr.prog, 'uTexelSize');
+
+      texDepthIn = createTex2D(DEPTH_W, DEPTH_H);
+      fboDepthIn = createFbo(texDepthIn);
+      texFlowTiny = createTex2D(TINY_FLOW_W, TINY_FLOW_H);
+      fboFlowTiny = createFbo(texFlowTiny);
+
+      texZipDepth = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texZipDepth);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, DEPTH_W, DEPTH_H, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+
+      texDepthCurr = createTex2D(FLOW_HI_W, FLOW_HI_H);
+      fboDepthCurr = createFbo(texDepthCurr);
+      texDepthPrev = createTex2D(FLOW_HI_W, FLOW_HI_H);
+      fboDepthPrev = createFbo(texDepthPrev);
+      gl.clearColor(0.5, 0.0, 0.0, 1.0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthCurr);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthPrev);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.clearColor(0.0, 0.0, 0.0, 1.0);
+
+      if (pboSupported) {
+        for (var p = 0; p < 2; p++) {
+          depthPboRing[p] = gl.createBuffer();
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, depthPboRing[p]);
+          gl.bufferData(gl.PIXEL_PACK_BUFFER, DEPTH_W * DEPTH_H * 4, gl.STREAM_READ);
+          flowPboRing[p] = gl.createBuffer();
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, flowPboRing[p]);
+          gl.bufferData(gl.PIXEL_PACK_BUFFER, TINY_FLOW_W * TINY_FLOW_H * 4, gl.STREAM_READ);
+        }
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      depthResourcesReady = true;
+    }
+    if (enhancedW !== canvasW || enhancedH !== canvasH || !texEnhanced) {
+      if (texEnhanced) gl.deleteTexture(texEnhanced);
+      if (fboEnhanced) gl.deleteFramebuffer(fboEnhanced);
+      texEnhanced = createTex2D(canvasW, canvasH);
+      fboEnhanced = createFbo(texEnhanced);
+      enhancedW = canvasW;
+      enhancedH = canvasH;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    return true;
+  }
+
+  function resetDepthPboFences() {
+    depthPboWriteIdx = 0;
+    for (var i = 0; i < 2; i++) {
+      depthPboValid[i] = false;
+      flowPboValid[i] = false;
+      if (gl && depthPboFences[i]) {
+        try { gl.deleteSync(depthPboFences[i]); } catch (e) {}
+      }
+      depthPboFences[i] = null;
+    }
+  }
+
+  function ensureB64Lookup() {
+    if (B64_LOOKUP) return B64_LOOKUP;
+    B64_LOOKUP = new Uint8Array(256);
+    for (var i = 0; i < B64_CHARS.length; i++) {
+      B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
+    }
+    return B64_LOOKUP;
+  }
+
+  function uint8ToBase64(bytes) {
+    var parts = [];
+    var len = bytes.length;
+    var chunk = 12288;
+    for (var i = 0; i < len; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, Math.min(len, i + chunk))));
+    }
+    return btoa(parts.join(''));
+  }
+
+  function base64ToUint8(b64) {
+    var lut = ensureB64Lookup();
+    var len = b64.length;
+    var pad = 0;
+    if (len > 0 && b64.charAt(len - 1) === '=') pad++;
+    if (len > 1 && b64.charAt(len - 2) === '=') pad++;
+    var outLen = (len * 3) / 4 - pad;
+    var out = new Uint8Array(outLen);
+    var p = 0;
+    for (var i = 0; i < len; i += 4) {
+      var a = lut[b64.charCodeAt(i)];
+      var b = lut[b64.charCodeAt(i + 1)];
+      var c = lut[b64.charCodeAt(i + 2)];
+      var d = lut[b64.charCodeAt(i + 3)];
+      var trip = (a << 18) | (b << 12) | (c << 6) | d;
+      if (p < outLen) out[p++] = (trip >> 16) & 0xFF;
+      if (p < outLen) out[p++] = (trip >> 8) & 0xFF;
+      if (p < outLen) out[p++] = trip & 0xFF;
+    }
+    return out;
+  }
+
   function resetGlForContextLoss() {
     resetPboState();
+    resetDepthPboFences();
+    releaseDepthResources();
     gl = null;
     glW = 0;
     glH = 0;
     canvasW = 0;
     canvasH = 0;
+    hasFastFlowLuma = false;
     glFailed = false;
   }
 
@@ -1118,7 +1533,7 @@
 
   function syncEnhanceDom() {
     if (!video || !canvas) return;
-    if (enhanceMode === MODE_OFF || glFailed) {
+    if (!useWebGl()) {
       if (canvas.style) canvas.style.display = 'none';
       if (video.classList) video.classList.remove('gl-hidden');
     } else {
@@ -1188,7 +1603,7 @@
     gl.uniform1f(progWarp.uAlpha, alpha);
     gl.bindVertexArray(vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    renderRcasToCanvas(texMid, true);
+    renderRcasToCanvas(texMid, true, alpha);
   }
 
   // Hold the warp for two display vsyncs (16.7 ms at 120 Hz, 22.2 ms at 90 Hz), then show
@@ -1215,7 +1630,7 @@
       }
       pendingRealFrame = false;
       realFramePresented = true;
-      renderRcasToCanvas(texRing[currUniqueSlot], false);
+      renderRcasToCanvas(texRing[currUniqueSlot], false, 0.0);
     }
     function step() {
       realFrameRafId = 0;
@@ -1233,8 +1648,227 @@
     }
   }
 
-  function renderRcasToCanvas(srcTex, isGenerated) {
+  function stepDepthInferenceAndFuse(enhancedTex, hasFlowTex) {
+    if (!window.GTA60Bridge || typeof GTA60Bridge.exchangeDepth !== 'function') return;
+    var rgbB64 = '';
+    var flowB64 = '';
+    var haveFrameToSubmit = false;
+    var wantFlow = (zipDepthMode === 1 && hasFlowTex);
+
+    if (pboSupported) {
+      var readIdx = 1 - depthPboWriteIdx;
+      if (depthPboValid[readIdx] && depthPboFences[readIdx]) {
+        var st = gl.clientWaitSync(depthPboFences[readIdx], 0, 0);
+        if (st === gl.ALREADY_SIGNALED || st === gl.CONDITION_SATISFIED) {
+          gl.deleteSync(depthPboFences[readIdx]);
+          depthPboFences[readIdx] = null;
+          depthPboValid[readIdx] = false;
+
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, depthPboRing[readIdx]);
+          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, depthRgbaBuf);
+          for (var i = 0, s = 0, d = 0; i < DEPTH_W * DEPTH_H; i++, s += 4, d += 3) {
+            depthRgbBuf[d] = depthRgbaBuf[s];
+            depthRgbBuf[d + 1] = depthRgbaBuf[s + 1];
+            depthRgbBuf[d + 2] = depthRgbaBuf[s + 2];
+          }
+          rgbB64 = uint8ToBase64(depthRgbBuf);
+          haveFrameToSubmit = true;
+
+          if (flowPboValid[readIdx]) {
+            flowPboValid[readIdx] = false;
+            gl.bindBuffer(gl.PIXEL_PACK_BUFFER, flowPboRing[readIdx]);
+            gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, tinyFlowBuf);
+            flowB64 = uint8ToBase64(tinyFlowBuf);
+          }
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        }
+      }
+      var now = nowMs();
+      if (!depthPboValid[depthPboWriteIdx] && (now - lastDepthExchangeMs >= 33 || !depthValid)) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthIn);
+        gl.viewport(0, 0, DEPTH_W, DEPTH_H);
+        gl.useProgram(progBlitBottomUp.prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, enhancedTex);
+        gl.uniform1i(progBlitBottomUp.uTex, 0);
+        gl.bindVertexArray(vao);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, depthPboRing[depthPboWriteIdx]);
+        gl.readPixels(0, 0, DEPTH_W, DEPTH_H, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+        depthPboValid[depthPboWriteIdx] = true;
+
+        if (wantFlow) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowTiny);
+          gl.viewport(0, 0, TINY_FLOW_W, TINY_FLOW_H);
+          gl.useProgram(progFlowTiny.prog);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
+          gl.uniform1i(progFlowTiny.uFlowTex, 0);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, flowPboRing[depthPboWriteIdx]);
+          gl.readPixels(0, 0, TINY_FLOW_W, TINY_FLOW_H, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+          flowPboValid[depthPboWriteIdx] = true;
+        } else {
+          flowPboValid[depthPboWriteIdx] = false;
+        }
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        depthPboFences[depthPboWriteIdx] = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        gl.flush();
+        depthPboWriteIdx = 1 - depthPboWriteIdx;
+      }
+    } else if (nowMs() - lastDepthExchangeMs >= 80 || !depthValid) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthIn);
+      gl.viewport(0, 0, DEPTH_W, DEPTH_H);
+      gl.useProgram(progBlitBottomUp.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, enhancedTex);
+      gl.uniform1i(progBlitBottomUp.uTex, 0);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.readPixels(0, 0, DEPTH_W, DEPTH_H, gl.RGBA, gl.UNSIGNED_BYTE, depthRgbaBuf);
+      for (var j = 0, sb = 0, db = 0; j < DEPTH_W * DEPTH_H; j++, sb += 4, db += 3) {
+        depthRgbBuf[db] = depthRgbaBuf[sb];
+        depthRgbBuf[db + 1] = depthRgbaBuf[sb + 1];
+        depthRgbBuf[db + 2] = depthRgbaBuf[sb + 2];
+      }
+      rgbB64 = uint8ToBase64(depthRgbBuf);
+      haveFrameToSubmit = true;
+      if (wantFlow) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowTiny);
+        gl.viewport(0, 0, TINY_FLOW_W, TINY_FLOW_H);
+        gl.useProgram(progFlowTiny.prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
+        gl.uniform1i(progFlowTiny.uFlowTex, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.readPixels(0, 0, TINY_FLOW_W, TINY_FLOW_H, gl.RGBA, gl.UNSIGNED_BYTE, tinyFlowBuf);
+        flowB64 = uint8ToBase64(tinyFlowBuf);
+      }
+    }
+
+    var nowEx = nowMs();
+    if (haveFrameToSubmit || depthValid || (nowEx - lastDepthExchangeMs >= 33)) {
+      lastDepthExchangeMs = nowEx;
+      var respB64 = GTA60Bridge.exchangeDepth(rgbB64, flowB64, zipDepthMode, zipDepthStrength);
+      if (respB64 && respB64.length >= 64) {
+        var respBytes = base64ToUint8(respB64);
+        if (respBytes.length >= 52) {
+          var dv = new DataView(respBytes.buffer, respBytes.byteOffset, 52);
+          for (var f = 0; f < 13; f++) {
+            depthParams[f] = dv.getFloat32(f * 4, true);
+          }
+          if (depthParams[12] > 0.5 && respBytes.length >= 52 + DEPTH_W * DEPTH_H) {
+            depthU8Buf.set(respBytes.subarray(52, 52 + DEPTH_W * DEPTH_H));
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, texZipDepth);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, DEPTH_W, DEPTH_H, gl.RED, gl.UNSIGNED_BYTE, depthU8Buf);
+            depthValid = true;
+          }
+        }
+      }
+    }
+
+    if (!depthValid) return;
+
+    // Fuse ZipDepth + GTA cues into top-down 320x180 depth texture.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboDepthCurr);
+    gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
+    gl.useProgram(progDepthFuse.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texZipDepth);
+    gl.uniform1i(progDepthFuse.uZipDepthTex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
+    gl.uniform1i(progDepthFuse.uCurrLuma, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
+    gl.uniform1i(progDepthFuse.uFlowTex, 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, texDepthPrev);
+    gl.uniform1i(progDepthFuse.uPrevDepthTex, 3);
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, enhancedTex);
+    gl.uniform1i(progDepthFuse.uCurrColorTex, 4);
+    gl.uniform2f(progDepthFuse.uZipTexel, 1.0 / DEPTH_W, 1.0 / DEPTH_H);
+    gl.uniform2f(progDepthFuse.uLumaTexel, 1.0 / FLOW_HI_W, 1.0 / FLOW_HI_H);
+    gl.uniform4f(progDepthFuse.uGtaWeights, depthParams[0], depthParams[1], depthParams[2], depthParams[3]);
+    gl.uniform4f(progDepthFuse.uFoeAndMotion, depthParams[4], depthParams[5], depthParams[6], depthParams[7]);
+    gl.uniform4f(progDepthFuse.uGlobalMotion, depthParams[10], depthParams[11], 0.0, 0.0);
+    gl.uniform1f(progDepthFuse.uHasHistory, depthHasHistory ? 1.0 : 0.0);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    var tmpD = texDepthCurr;
+    var tmpDF = fboDepthCurr;
+    texDepthCurr = texDepthPrev;
+    fboDepthCurr = fboDepthPrev;
+    texDepthPrev = tmpD;
+    fboDepthPrev = tmpDF;
+    depthHasHistory = true;
+  }
+
+  function renderRcasToCanvas(srcTex, isGenerated, subFrameFlowOff) {
     if (!gl || !glW || !glH || !canvasW || !canvasH) return;
+    var useSr = superResActive();
+    var sharp = (enhanceMode === MODE_OFF) ? 0.0 : (useSr ? Math.min(rcasSharpness, 0.10) : rcasSharpness);
+    if (isGenerated) sharp *= 0.5;
+    var doSr = (enhanceMode !== MODE_OFF && useSr) ? 1.0 : 0.0;
+    var wantStereo = (stereoOutput && zipDepthMode !== 0);
+
+    if (wantStereo && ensureDepthResources()) {
+      // 1. Render monoscopic enhanced image ONCE into fboEnhanced.
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboEnhanced);
+      gl.viewport(0, 0, canvasW, canvasH);
+      gl.useProgram(progRcasFbo.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, srcTex);
+      gl.uniform1i(progRcasFbo.uInputTex, 0);
+      gl.uniform2f(progRcasFbo.uTexelSize, 1.0 / glW, 1.0 / glH);
+      gl.uniform1f(progRcasFbo.uSharpness, sharp);
+      gl.uniform1f(progRcasFbo.uSuperRes, doSr);
+      gl.uniform1f(progRcasFbo.uLookMode, lookMode * 1.0);
+      gl.bindVertexArray(vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      if (!isGenerated) {
+        var haveFlow = (zipDepthMode === 1) && (hasFastFlowLuma || hasUniqueHistory >= 2);
+        stepDepthInferenceAndFuse(texEnhanced, haveFlow);
+      }
+
+      // 2. Render side-by-side StereoMode.LeftRight onto the WebGL2 canvas.
+      var halfW = Math.max(1, (canvasW / 2) | 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.useProgram(progStereoDibr.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texEnhanced);
+      gl.uniform1i(progStereoDibr.uEnhancedTex, 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, texDepthPrev);
+      gl.uniform1i(progStereoDibr.uDepthTex, 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
+      gl.uniform1i(progStereoDibr.uFlowTex, 2);
+      gl.uniform1f(progStereoDibr.uMaxDispUv, depthValid ? depthParams[8] : 0.0);
+      gl.uniform1f(progStereoDibr.uConvDepth, depthValid ? depthParams[9] : 0.52);
+      gl.uniform1f(progStereoDibr.uSubFrameFlowOff, subFrameFlowOff || 0.0);
+      gl.uniform2f(progStereoDibr.uTexelSize, 1.0 / glW, 1.0 / glH);
+      gl.bindVertexArray(vao);
+
+      gl.viewport(0, 0, halfW, canvasH);
+      gl.uniform1f(progStereoDibr.uEyeSign, -1.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      gl.viewport(halfW, 0, canvasW - halfW, canvasH);
+      gl.uniform1f(progStereoDibr.uEyeSign, 1.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      statOutFrames++;
+      if (isGenerated) statFgFrames++;
+      return;
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvasW, canvasH);
     gl.useProgram(progRcas.prog);
@@ -1242,11 +1876,8 @@
     gl.bindTexture(gl.TEXTURE_2D, srcTex);
     gl.uniform1i(progRcas.uInputTex, 0);
     gl.uniform2f(progRcas.uTexelSize, 1.0 / glW, 1.0 / glH);
-    var useSr = superResActive();
-    var sharp = useSr ? Math.min(rcasSharpness, 0.10) : rcasSharpness;
-    if (isGenerated) sharp *= 0.5;
     gl.uniform1f(progRcas.uSharpness, sharp);
-    gl.uniform1f(progRcas.uSuperRes, useSr ? 1.0 : 0.0);
+    gl.uniform1f(progRcas.uSuperRes, doSr);
     gl.uniform1f(progRcas.uLookMode, lookMode * 1.0);
     gl.bindVertexArray(vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -1254,8 +1885,93 @@
     if (isGenerated) statFgFrames++;
   }
 
+  function runOpticalFlowStages() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowCoarse);
+    gl.viewport(0, 0, FLOW_LO_W, FLOW_LO_H);
+    gl.useProgram(progFlowCoarse.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaLo[prevLumaIdx]);
+    gl.uniform1i(progFlowCoarse.uPrevLumaLo, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaLo[currLumaIdx]);
+    gl.uniform1i(progFlowCoarse.uCurrLumaLo, 1);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowFine);
+    gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
+    gl.useProgram(progFlowFine.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[prevLumaIdx]);
+    gl.uniform1i(progFlowFine.uPrevLumaHi, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
+    gl.uniform1i(progFlowFine.uCurrLumaHi, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texFlowCoarse);
+    gl.uniform1i(progFlowFine.uCoarseFlow, 2);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowSmooth);
+    gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
+    gl.useProgram(progFlowSmooth.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texFlowFine);
+    gl.uniform1i(progFlowSmooth.uRawFlowTex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
+    gl.uniform1i(progFlowSmooth.uCurrLuma, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
+    gl.uniform1i(progFlowSmooth.uPrevFlowTex, 2);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    var sT = texFlowSmooth;
+    var sF = fboFlowSmooth;
+    texFlowSmooth = texFlowPrev;
+    fboFlowSmooth = fboFlowPrev;
+    texFlowPrev = sT;
+    fboFlowPrev = sF;
+  }
+
+  function updateFastFlowForDepth(slotTex) {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboLumaHiScratch);
+    gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
+    gl.useProgram(progLuma.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, slotTex);
+    gl.uniform1i(progLuma.uVideoTex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
+    gl.uniform1i(progLuma.uPrevLumaTex, 1);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    prevLumaIdx = currLumaIdx;
+    currLumaIdx = 1 - currLumaIdx;
+    var tmpT = texLumaHi[currLumaIdx];
+    var tmpF = fboLumaHi[currLumaIdx];
+    texLumaHi[currLumaIdx] = texLumaHiScratch;
+    fboLumaHi[currLumaIdx] = fboLumaHiScratch;
+    texLumaHiScratch = tmpT;
+    fboLumaHiScratch = tmpF;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboLumaLo[currLumaIdx]);
+    gl.viewport(0, 0, FLOW_LO_W, FLOW_LO_H);
+    gl.useProgram(progDownsample.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
+    gl.uniform1i(progDownsample.uHiLumaTex, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    if (!hasFastFlowLuma) {
+      hasFastFlowLuma = true;
+      return;
+    }
+    runOpticalFlowStages();
+  }
+
   function processVideoFrameGpu() {
-    if (!video || enhanceMode === MODE_OFF) return;
+    if (!video || !useWebGl()) return;
     var vw = video.videoWidth || 0;
     var vh = video.videoHeight || 0;
     if (!vw || !vh || !ensureGl(vw, vh)) {
@@ -1266,12 +1982,17 @@
     var t0 = nowMs();
     cancelPendingRealFrame();
 
-    // Fast path for RCAS and SUPERRES: zero gl.readPixels CPU-GPU stall, <0.6 ms pure GPU pass!
-    if (enhanceMode === MODE_RCAS || enhanceMode === MODE_SUPERRES) {
+    // Fast path for OFF+3D, RCAS, and SUPERRES: runs optical flow only when GTA 3D stereo is active.
+    if (enhanceMode === MODE_OFF || enhanceMode === MODE_RCAS || enhanceMode === MODE_SUPERRES) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, texRing[currUniqueSlot]);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
-      renderRcasToCanvas(texRing[currUniqueSlot], false);
+      if (zipDepthMode === 1 && stereoOutput) {
+        updateFastFlowForDepth(texRing[currUniqueSlot]);
+      } else {
+        hasFastFlowLuma = false;
+      }
+      renderRcasToCanvas(texRing[currUniqueSlot], false, 0.0);
       statUniqueFrames++;
       var dtFast = nowMs() - t0;
       statGpuMsSum += dtFast;
@@ -1405,7 +2126,7 @@
       statDupeFrames++;
       if (!realFramePresented) {
         realFramePresented = true;
-        renderRcasToCanvas(texRing[currUniqueSlot], false);
+        renderRcasToCanvas(texRing[currUniqueSlot], false, 0.0);
       }
     } else {
       consecDupes = 0;
@@ -1437,65 +2158,18 @@
       var holdWarp = fgHoldWarps > 0;
       if (holdWarp) fgHoldWarps--;
       var isFg90 = (enhanceMode === MODE_FG90 || enhanceMode === MODE_FG90_SR);
-      var wantFlow = (enhanceMode === MODE_FG60 || enhanceMode === MODE_FG60_SR || isFg90) && fgActiveGate && hasUniqueHistory >= 2 && !holdWarp;
-      if (wantFlow) {
-        // Pass 3a: Level-0 Coarse Optical Flow (80x45)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowCoarse);
-        gl.viewport(0, 0, FLOW_LO_W, FLOW_LO_H);
-        gl.useProgram(progFlowCoarse.prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texLumaLo[prevLumaIdx]);
-        gl.uniform1i(progFlowCoarse.uPrevLumaLo, 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, texLumaLo[currLumaIdx]);
-        gl.uniform1i(progFlowCoarse.uCurrLumaLo, 1);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        // Pass 3b: Level-1 Fine Sub-Pixel Flow + Bidirectional Consistency Check (320x180)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowFine);
-        gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
-        gl.useProgram(progFlowFine.prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texLumaHi[prevLumaIdx]);
-        gl.uniform1i(progFlowFine.uPrevLumaHi, 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
-        gl.uniform1i(progFlowFine.uCurrLumaHi, 1);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, texFlowCoarse);
-        gl.uniform1i(progFlowFine.uCoarseFlow, 2);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        // Pass 3c: 3x3 Bilateral Edge-Preserving Flow Smoothing & Outlier Rejection (320x180)
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fboFlowSmooth);
-        gl.viewport(0, 0, FLOW_HI_W, FLOW_HI_H);
-        gl.useProgram(progFlowSmooth.prog);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texFlowFine);
-        gl.uniform1i(progFlowSmooth.uRawFlowTex, 0);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, texLumaHi[currLumaIdx]);
-        gl.uniform1i(progFlowSmooth.uCurrLuma, 1);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, texFlowPrev);
-        gl.uniform1i(progFlowSmooth.uPrevFlowTex, 2);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-        // Pass 4a + 4b: Render smooth-weighted warp (0.5 for FG60, 1/3 then 2/3 for FG90) + RCAS
-        renderWarpToCanvas(isFg90 ? 0.3333 : 0.5, texFlowSmooth);
-
-        var swapFlowTex = texFlowSmooth;
-        var swapFlowFbo = fboFlowSmooth;
-        texFlowSmooth = texFlowPrev;
-        fboFlowSmooth = fboFlowPrev;
-        texFlowPrev = swapFlowTex;
-        fboFlowPrev = swapFlowFbo;
-
+      var wantWarp = (enhanceMode === MODE_FG60 || enhanceMode === MODE_FG60_SR || isFg90) && fgActiveGate && hasUniqueHistory >= 2 && !holdWarp;
+      var wantDepthFlow = (zipDepthMode === 1 && stereoOutput && hasUniqueHistory >= 2);
+      if (wantWarp || wantDepthFlow) {
+        runOpticalFlowStages();
+      }
+      if (wantWarp) {
+        renderWarpToCanvas(isFg90 ? 0.3333 : 0.5, texFlowPrev);
         pendingRealFrame = true;
         scheduleRealFrame(isFg90);
       } else {
         realFramePresented = true;
-        renderRcasToCanvas(texRing[currUniqueSlot], false);
+        renderRcasToCanvas(texRing[currUniqueSlot], false, 0.0);
       }
     }
 
@@ -1856,6 +2530,15 @@
     if (cfg && typeof cfg.look === 'number') {
       lookMode = Math.max(0, Math.min(2, cfg.look | 0));
     }
+    if (cfg && typeof cfg.zipDepth === 'number') {
+      zipDepthMode = Math.max(0, Math.min(2, cfg.zipDepth | 0));
+    }
+    if (cfg && typeof cfg.zipDepthStrength === 'number') {
+      zipDepthStrength = Math.max(10, Math.min(100, cfg.zipDepthStrength | 0));
+    }
+    if (cfg && typeof cfg.stereoOutput === 'boolean') {
+      stereoOutput = cfg.stereoOutput;
+    }
     if (cfg && typeof cfg.displayHz === 'number') {
       displayHz = (cfg.displayHz | 0) === 90 ? 90 : 120;
     }
@@ -2024,7 +2707,7 @@
         lastRtpTs = (lastRtpTs + 3000) >>> 0;
         sendBin(channels.input, videoFeedbackReport(lastRtpTs, nowR - 4, nowR - 4, nowR - 2, nowR - 1));
       }
-      if (ready && dFrames > 0 && t - lastVfcAt > 1500 && (!document || !document.hidden) && enhanceMode !== MODE_OFF) {
+      if (ready && dFrames > 0 && t - lastVfcAt > 1500 && (!document || !document.hidden) && useWebGl()) {
         scheduleVideoFeedback(true);
       }
 
@@ -2145,6 +2828,38 @@
     return displayHz;
   }
 
+  function setZipDepth(mode, strengthPct) {
+    var nextMode = Math.max(0, Math.min(2, mode | 0));
+    zipDepthStrength = Math.max(10, Math.min(100, (strengthPct == null ? zipDepthStrength : strengthPct) | 0));
+    if (nextMode !== zipDepthMode) {
+      zipDepthMode = nextMode;
+      depthValid = false;
+      depthHasHistory = false;
+      hasFastFlowLuma = false;
+      resetDepthPboFences();
+      syncEnhanceDom();
+    }
+    B.log('zipDepth set to mode=' + zipDepthMode + ' strength=' + zipDepthStrength + '%');
+    return zipDepthMode;
+  }
+
+  function setStereoOutput(active) {
+    var next = !!active;
+    if (next === stereoOutput) return stereoOutput;
+    stereoOutput = next;
+    hasFastFlowLuma = false;
+    syncEnhanceDom();
+    if (gl && glW > 0 && glH > 0) {
+      ensureGl(glW, glH);
+    }
+    if (!stereoOutput && gl && enhanceMode !== MODE_OFF && glW > 0 && glH > 0) {
+      // Refresh monoscopic canvas immediately when HUD reopens.
+      renderRcasToCanvas(texRing[currUniqueSlot], false, 0.0);
+    }
+    B.log('stereoOutput set to ' + stereoOutput);
+    return stereoOutput;
+  }
+
   function setHudVisible(vis) {
     hudVisible = !!vis;
     if (hud && hud.style) hud.style.display = hudVisible ? 'block' : 'none';
@@ -2207,7 +2922,7 @@
       hasUniqueHistory = 0;
       consecDupes = 0;
       resetPboState();
-      if (canvas && canvas.style && enhanceMode !== MODE_OFF) {
+      if (canvas && canvas.style && useWebGl()) {
         canvas.style.display = 'none';
         void canvas.offsetHeight;
         canvasW = 0;
@@ -2221,7 +2936,7 @@
           var vp2 = video.play();
           if (vp2 && vp2.catch) vp2.catch(function () {});
         } catch (e) {}
-        if (canvas && canvas.style && enhanceMode !== MODE_OFF) {
+        if (canvas && canvas.style && useWebGl()) {
           canvasW = 0;
           canvasH = 0;
           syncEnhanceDom();
@@ -2268,6 +2983,12 @@
     consecDupes = 0;
     lastRumbleZero = true;
     resetPboState();
+    resetDepthPboFences();
+    depthValid = false;
+    depthHasHistory = false;
+    hasFastFlowLuma = false;
+    stereoOutput = false;
+    syncEnhanceDom();
     statUniqueFrames = 0;
     statDupeFrames = 0;
     statOutFrames = 0;
@@ -2306,6 +3027,8 @@
     setEnhance: setEnhance,
     setLook: setLook,
     setDisplayHz: setDisplayHz,
+    setZipDepth: setZipDepth,
+    setStereoOutput: setStereoOutput,
     setHudVisible: setHudVisible,
     onResume: onResume,
     stop: stopInternal,

@@ -67,7 +67,7 @@ Built in OpenGL ES 3.0 / 3.1 directly on the Quest 3's Snapdragon XR2 Gen 2 (Adr
   - **Automatic GTA Gameplay Adaptation**: `GTA` mode automatically distinguishes driving vs. third-person on-foot gameplay from optical-flow ego-stationarity and lateral flank speed (with no manual mode switching), reinforcing the car hood/roof or off-center character silhouette while relaxing priors during cutscenes, menus, or camera pans.
   - **Forward-Motion Parallax & Steering**: Estimates the camera Focus-of-Expansion (`FOE`) from optical flow to boost radial roadside speed parallax and shift steering hood bias cleanly into depth.
   - **HUD Screen-Plane Lock & Anti-Pumping**: Excludes the GTA minimap, top-right HUD, reticle, and static subtitles from percentile normalization (and pins them to zero parallax so HUD text stays razor-sharp), anchors sky depth with an asymmetric EMA, and blends a below-horizon ground perspective floor.
-- **Zero-Copy OpenXR Stereo Layer**: Renders side-by-side (`3840×1080`, `1920×1080` per eye) into a `StereoMode.LeftRight` `PanelSceneObject` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** (`Off / GTA / Standard`) + **3D Depth Strength** (`10%–100%`).
+- **Zero-Copy OpenXR Stereo Layer (All Streaming Modes)**: Supported across **Capture (LAN & USB-C)**, **PC Relay**, **PlayStation Remote Play**, and **Xbox Direct (Remote Play)** via `StereoMode.LeftRight` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** (`Off / GTA / Standard`) + **3D Depth Strength** (`10%–100%`).
 
 ### Windows PC D3D12 Pipeline (`src/`)
 

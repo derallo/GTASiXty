@@ -123,7 +123,8 @@ final class GameScreenshotCapturer {
         final Handler h = copyHandler;
         final Window window = activity.getWindow();
         if (h == null || window == null) return null;
-        final Bitmap bmp = Bitmap.createBitmap(OUT_W, OUT_H, Bitmap.Config.ARGB_8888);
+        final boolean directSbs = SpatialDisplayBridge.isDirectStereoActive();
+        final Bitmap bmp = Bitmap.createBitmap(directSbs ? (OUT_W * 2) : OUT_W, OUT_H, Bitmap.Config.ARGB_8888);
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicInteger resultCode = new AtomicInteger(PixelCopy.ERROR_UNKNOWN);
         try {
@@ -136,6 +137,11 @@ final class GameScreenshotCapturer {
                 return null;
             }
             if (resultCode.get() == PixelCopy.SUCCESS) {
+                if (directSbs) {
+                    final Bitmap leftEye = Bitmap.createBitmap(bmp, 0, 0, OUT_W, OUT_H);
+                    bmp.recycle();
+                    return compressAndRecycle(leftEye);
+                }
                 return compressAndRecycle(bmp);
             }
             Log.d(TAG, "Window PixelCopy status=" + resultCode.get());

@@ -257,8 +257,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     };
 
-    private void syncMenuOverlayOpen() {
-        final boolean open = (hudBar != null && hudBar.getVisibility() == View.VISIBLE)
+    void syncMenuOverlayOpen() {
+        final boolean hudOpen;
+        if (directMode) {
+            hudOpen = direct != null && direct.isHudVisible();
+        } else if (psRemoteMode) {
+            hudOpen = psRemote != null && psRemote.isHudVisible();
+        } else {
+            hudOpen = hudBar != null && hudBar.getVisibility() == View.VISIBLE;
+        }
+        final boolean open = hudOpen
                 || (displayControls != null && displayControls.getVisibility() == View.VISIBLE);
         SpatialDisplayBridge.setMenuOverlayOpen(open);
     }
@@ -326,8 +334,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
             });
         }
-        SpatialDisplayBridge.setStreamStereoCapable(
-                !directMode && !psRemoteMode && (gl != null || isUsbCaptureRunning()));
+        final boolean stereoCapable = psRemoteMode
+                ? (psRemote != null && psRemote.isStreaming())
+                : (!directMode && (gl != null || isUsbCaptureRunning()));
+        SpatialDisplayBridge.setStreamStereoCapable(stereoCapable);
         if (!captureMode && !directMode && !psRemoteMode && streaming.get() && gl == null
                 && settings.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
             setStatus("3D enabled \u2014 reconnect PC stream to activate 3D depth");

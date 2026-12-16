@@ -95,6 +95,7 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
     private Button bitrateBtn;
     private Button enhanceBtn;
     private Button lookBtn;
+    private Button zipDepthBtn;
     private Button hzBtn;
     private Button psBtn;
     private Button touchBtn;
@@ -162,6 +163,13 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
             if (gl != null) {
                 gl.setTaaEnabled(settings.taaEnabled);
                 gl.setComputeFlowEnabled(settings.computeFlowEnabled);
+                gl.setZipDepthMode(settings.zipDepthMode);
+                gl.setZipDepthStrengthPct(settings.zipDepthStrengthPct);
+            }
+            if (zipDepthBtn != null) {
+                final boolean on = settings.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+                zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthShortLabel(settings.zipDepthMode));
+                zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
             }
             final Activity act = PsRemoteController.this.activity;
             if (streaming && streamWidth > 0 && streamHeight > 0 && act instanceof MainActivity) {
@@ -223,6 +231,7 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
                     return;
                 }
                 bar.setVisibility(View.GONE);
+                notifyMainOverlayChanged();
             }
         }
     };
@@ -267,15 +276,27 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
         return streaming || starting.get();
     }
 
+    boolean isHudVisible() {
+        return visible && bar != null && bar.getVisibility() == View.VISIBLE;
+    }
+
+    private void notifyMainOverlayChanged() {
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).syncMenuOverlayOpen();
+        }
+    }
+
     void hideHud() {
         uiHandler.removeCallbacks(autoHideHudTick);
         if (bar != null) bar.setVisibility(View.GONE);
+        notifyMainOverlayChanged();
     }
 
     void toggleHud() {
         if (!visible || bar == null) return;
         final boolean show = bar.getVisibility() != View.VISIBLE;
         bar.setVisibility(show ? View.VISIBLE : View.GONE);
+        notifyMainOverlayChanged();
         if (show) {
             if (activity instanceof MainActivity) {
                 ((MainActivity) activity).notifyMenuOpenedOrInteracted();
@@ -302,6 +323,7 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
         SpatialDisplayBridge.addUiListener(spatialUiListener);
         loadSavedConsoleSelection();
         bar.setVisibility(View.VISIBLE);
+        notifyMainOverlayChanged();
         applyRefreshRate();
         updateButtons();
         lastStatTimeMs = System.currentTimeMillis();
@@ -326,6 +348,9 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
         uiHandler.removeCallbacks(telemetryTick);
         stop();
         if (bar != null) bar.setVisibility(View.GONE);
+        notifyMainOverlayChanged();
+        SpatialDisplayBridge.registerFrameSnapshotProvider(null);
+        SpatialDisplayBridge.setStreamStereoCapable(false);
     }
 
     void destroy() {
@@ -566,6 +591,22 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
         });
         hoverHints.attach(lookBtn, "Look: Cycle color presets \u2014 Normal, Vivid, or Night.");
         row2.addView(lookBtn);
+
+        final SpatialDisplayBridge.DisplaySettings initDisplay = SpatialDisplayBridge.getSettings();
+        zipDepthBtn = button(
+                "3D: " + SpatialDisplayBridge.zipDepthShortLabel(initDisplay.zipDepthMode),
+                initDisplay.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF ? "#0284C7" : "#1E293B",
+                v -> {
+                    final SpatialDisplayBridge.DisplaySettings cur = SpatialDisplayBridge.getSettings();
+                    cur.zipDepthMode = (cur.zipDepthMode + 1) % SpatialDisplayBridge.ZIP_DEPTH_MODE_COUNT;
+                    SpatialDisplayBridge.applyFromUi(activity, cur);
+                    setStatus("ZipDepth 3D: " + SpatialDisplayBridge.zipDepthModeLabel(cur.zipDepthMode)
+                            + (cur.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF
+                                    ? " (hide menu to view in 3D)" : ""));
+                });
+        hoverHints.attach(zipDepthBtn,
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA / Standard). Hide menu to view in 3D.");
+        row2.addView(zipDepthBtn);
 
         hzBtn = button(refreshHz + " Hz", "#1E293B", v -> {
             refreshHz = (refreshHz == 120) ? 90 : 120;
@@ -960,6 +1001,8 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
                     captureGl = gl;
                     mediaCodec = mc;
                 }
+                SpatialDisplayBridge.registerFrameSnapshotProvider(gl::captureMonoscopicJpeg);
+                SpatialDisplayBridge.setStreamStereoCapable(true);
 
                 streaming = true;
                 decodeOutThread = new Thread(() -> drainDecoderLoop(mc), "GTA60-PsDecOut");
@@ -978,6 +1021,7 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
                         if (sv != null) sv.getHolder().setFixedSize(dims[0], dims[1]);
                         ma.adjustSurfaceAspect(width, height);
                         ma.applySurfaceFrameRate(effectiveSurfaceFrameRate());
+                        ma.syncMenuOverlayOpen();
                     }
                     applyRefreshRate();
                     ensurePadTicker(true);
@@ -1048,6 +1092,7 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
             ensurePadTicker(false);
             uiHandler.removeCallbacks(autoHideHudTick);
             updateButtons();
+            notifyMainOverlayChanged();
         });
 
         final long h = sessionHandle;
@@ -1082,6 +1127,8 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
             try { mc.stop(); } catch (Exception ignored) {}
             try { mc.release(); } catch (Exception ignored) {}
         }
+        SpatialDisplayBridge.registerFrameSnapshotProvider(null);
+        SpatialDisplayBridge.setStreamStereoCapable(false);
         final CaptureGlRenderer gl;
         synchronized (codecLock) {
             gl = captureGl;
@@ -1133,6 +1180,9 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
                     if (!firstFrameRendered) {
                         firstFrameRendered = true;
                         Log.i(TAG, String.format("First PS Remote frame rendered (%dx%d)", streamWidth, streamHeight));
+                        if (SpatialDisplayBridge.getSettings().zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF) {
+                            uiHandler.post(() -> scheduleAutoHideHud(4000));
+                        }
                     }
                     final CaptureGlRenderer gl = captureGl;
                     if (gl != null) {
@@ -1469,6 +1519,12 @@ final class PsRemoteController implements PsChiakiNative.SessionCallback {
             final boolean active = streaming || starting.get();
             startStopBtn.setText(active ? "Stop" : "Start");
             startStopBtn.setBackgroundColor(Color.parseColor(active ? "#DC2626" : "#16A34A"));
+        }
+        if (zipDepthBtn != null) {
+            final SpatialDisplayBridge.DisplaySettings ds = SpatialDisplayBridge.getSettings();
+            final boolean on = ds.zipDepthMode != SpatialDisplayBridge.ZIP_DEPTH_OFF;
+            zipDepthBtn.setText("3D: " + SpatialDisplayBridge.zipDepthShortLabel(ds.zipDepthMode));
+            zipDepthBtn.setBackgroundColor(Color.parseColor(on ? "#0284C7" : "#1E293B"));
         }
     }
 

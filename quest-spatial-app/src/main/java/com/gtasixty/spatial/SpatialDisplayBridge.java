@@ -239,6 +239,11 @@ public final class SpatialDisplayBridge {
         void onRecenterRequested();
         void onRefreshRateRequested(int hz);
         default void onStereoLayerVisibilityChanged(boolean visible) {}
+        default void onMainPanelStereoChanged(boolean stereoLeftRight) {}
+    }
+
+    public interface DirectStereoListener {
+        void onDirectStereoChanged(boolean active);
     }
 
     public interface FrameSnapshotProvider {
@@ -263,6 +268,8 @@ public final class SpatialDisplayBridge {
     private static final CopyOnWriteArrayList<UiListener> UI_LISTENERS = new CopyOnWriteArrayList<>();
     private static final CopyOnWriteArrayList<ControllerVisibilityListener> CTRL_VIS_LISTENERS =
             new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<DirectStereoListener> DIRECT_STEREO_LISTENERS =
+            new CopyOnWriteArrayList<>();
     private static final DisplaySettings CURRENT = new DisplaySettings();
 
     private static boolean loaded = false;
@@ -276,9 +283,11 @@ public final class SpatialDisplayBridge {
     private static WeakReference<FrameSnapshotProvider> snapshotProviderRef = new WeakReference<>(null);
     private static volatile android.view.Surface stereoVideoSurface = null;
     private static volatile boolean streamStereoCapable = false;
+    private static volatile boolean directStereoCapable = false;
     private static volatile boolean menuOverlayOpen = true;
     private static volatile boolean stereoSliderPreview = false;
     private static volatile boolean stereoLayerVisible = false;
+    private static volatile boolean directStereoActive = false;
 
     private SpatialDisplayBridge() {}
 
@@ -380,10 +389,12 @@ public final class SpatialDisplayBridge {
             final DisplaySettings snap = getSettings();
             final int hz = requestedRefreshHz;
             final boolean stereoVis = stereoLayerVisible;
+            final boolean directStereo = directStereoActive;
             MAIN.post(() -> {
                 listener.onRefreshRateRequested(hz);
                 listener.onDisplaySettingsChanged(snap);
                 listener.onStereoLayerVisibilityChanged(stereoVis);
+                listener.onMainPanelStereoChanged(directStereo);
             });
         }
     }
@@ -508,6 +519,27 @@ public final class SpatialDisplayBridge {
         recomputeStereoLayerVisible();
     }
 
+    static void setDirectStereoCapable(boolean capable) {
+        directStereoCapable = capable;
+        recomputeStereoLayerVisible();
+    }
+
+    static void addDirectStereoListener(DirectStereoListener listener) {
+        if (listener != null && !DIRECT_STEREO_LISTENERS.contains(listener)) {
+            DIRECT_STEREO_LISTENERS.add(listener);
+            final boolean active = directStereoActive;
+            MAIN.post(() -> listener.onDirectStereoChanged(active));
+        }
+    }
+
+    static void removeDirectStereoListener(DirectStereoListener listener) {
+        DIRECT_STEREO_LISTENERS.remove(listener);
+    }
+
+    public static boolean isDirectStereoActive() {
+        return directStereoActive;
+    }
+
     static void setMenuOverlayOpen(boolean open) {
         menuOverlayOpen = open;
         recomputeStereoLayerVisible();
@@ -529,15 +561,35 @@ public final class SpatialDisplayBridge {
         }
         final android.view.Surface surf = stereoVideoSurface;
         final boolean surfValid = surf != null && surf.isValid();
-        final boolean next = streamStereoCapable
+        final boolean nextOverlay = streamStereoCapable
                 && surfValid
                 && mode != ZIP_DEPTH_OFF
                 && (!menuOverlayOpen || stereoSliderPreview);
-        if (stereoLayerVisible == next) return;
-        stereoLayerVisible = next;
+        final boolean nextDirect = !nextOverlay
+                && directStereoCapable
+                && mode != ZIP_DEPTH_OFF
+                && !menuOverlayOpen;
+
+        final boolean overlayChanged = (stereoLayerVisible != nextOverlay);
+        final boolean directChanged = (directStereoActive != nextDirect);
+        if (!overlayChanged && !directChanged) return;
+
+        stereoLayerVisible = nextOverlay;
+        directStereoActive = nextDirect;
+
         final SpatialListener s = spatialRef.get();
-        if (s != null) {
-            MAIN.post(() -> s.onStereoLayerVisibilityChanged(next));
+        if (overlayChanged && s != null) {
+            MAIN.post(() -> s.onStereoLayerVisibilityChanged(nextOverlay));
+        }
+        if (directChanged) {
+            if (s != null) {
+                MAIN.post(() -> s.onMainPanelStereoChanged(nextDirect));
+            }
+            MAIN.post(() -> {
+                for (DirectStereoListener l : DIRECT_STEREO_LISTENERS) {
+                    l.onDirectStereoChanged(nextDirect);
+                }
+            });
         }
     }
 
