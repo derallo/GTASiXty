@@ -101,7 +101,7 @@ public class ZipDepthGtaTest {
         for (int i = 0; i < 20; i++) {
             // Steering right -> pan tx = -0.03, forward expansion sx = sy = -0.04
             driveP = enhancer.analyzeGtaFrame(
-                    SpatialDisplayBridge.ZIP_DEPTH_GTA_AUTO, 60,
+                    SpatialDisplayBridge.ZIP_DEPTH_GTA, 60,
                     -0.03f, 0.01f, -0.04f, -0.04f,
                     drivingFlow, w, h, maxUv);
         }
@@ -122,7 +122,7 @@ public class ZipDepthGtaTest {
         GtaDepthEnhancer.FrameParams footP = null;
         for (int i = 0; i < 40; i++) {
             footP = enhancer.analyzeGtaFrame(
-                    SpatialDisplayBridge.ZIP_DEPTH_GTA_AUTO, 60,
+                    SpatialDisplayBridge.ZIP_DEPTH_GTA, 60,
                     0.0f, 0.0f, -0.002f, -0.002f,
                     footFlow, w, h, maxUv);
         }
@@ -130,15 +130,15 @@ public class ZipDepthGtaTest {
         assertTrue("GTA Auto should transition to on-foot weight, got " + footP.playerWeight, footP.playerWeight > 0.75f);
         assertTrue("GTA Auto should decay car weight on foot, got " + footP.carWeight, footP.carWeight < 0.30f);
 
-        // Pure ZipDepth mode must zero all GTA priors
-        GtaDepthEnhancer.FrameParams pureP = enhancer.analyzeGtaFrame(
-                SpatialDisplayBridge.ZIP_DEPTH_PURE, 80,
+        // Standard ZipDepth mode must zero all GTA priors
+        GtaDepthEnhancer.FrameParams stdP = enhancer.analyzeGtaFrame(
+                SpatialDisplayBridge.ZIP_DEPTH_STANDARD, 80,
                 0.02f, -0.01f, -0.05f, -0.05f,
                 drivingFlow, w, h, maxUv);
-        assertEquals(0.0f, pureP.carWeight, 1e-6f);
-        assertEquals(0.0f, pureP.playerWeight, 1e-6f);
-        assertEquals(0.0f, pureP.fwdMotionWeight, 1e-6f);
-        assertEquals(0.0f, pureP.groundWeight, 1e-6f);
+        assertEquals(0.0f, stdP.carWeight, 1e-6f);
+        assertEquals(0.0f, stdP.playerWeight, 1e-6f);
+        assertEquals(0.0f, stdP.fwdMotionWeight, 1e-6f);
+        assertEquals(0.0f, stdP.groundWeight, 1e-6f);
     }
 
     @Test

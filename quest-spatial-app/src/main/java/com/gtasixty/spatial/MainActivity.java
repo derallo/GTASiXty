@@ -679,7 +679,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             ? " (hide menu to view in 3D)" : ""));
         });
         hoverHints.attach(zipDepthBtn,
-                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off, GTA Auto, Driving, On-Foot, or Standard). Hide menu to view in 3D.");
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA / Standard). Hide menu to view in 3D.");
         row2.addView(zipDepthBtn);
 
         captureHzBtn = makeButton(captureRefreshHz + " Hz", "#1E293B");

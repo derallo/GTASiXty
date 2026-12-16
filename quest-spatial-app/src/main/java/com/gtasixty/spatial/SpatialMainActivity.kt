@@ -218,10 +218,8 @@ class SpatialMainActivity : AppSystemActivity(), SpatialDisplayBridge.SpatialLis
                 val str = intent.getStringExtra("zipDepth")
                 if (str != null) {
                     updated.zipDepthMode = when (str.lowercase()) {
-                        "auto", "gta_auto", "gtaauto" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_AUTO
-                        "driving", "gta_driving", "car" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_DRIVING
-                        "onfoot", "on_foot", "foot", "player" -> SpatialDisplayBridge.ZIP_DEPTH_GTA_ON_FOOT
-                        "pure", "standard" -> SpatialDisplayBridge.ZIP_DEPTH_PURE
+                        "gta", "auto", "gta_auto", "on", "true" -> SpatialDisplayBridge.ZIP_DEPTH_GTA
+                        "standard", "pure", "std" -> SpatialDisplayBridge.ZIP_DEPTH_STANDARD
                         else -> SpatialDisplayBridge.ZIP_DEPTH_OFF
                     }
                 } else {

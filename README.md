@@ -9,7 +9,7 @@ Play your **Xbox Series X|S** on a **Meta Quest 3** at up to **1440p60 / 120 fps
 ## Highlights
 
 - **Jimmy's Room 3D VR Environment** — Step inside Jimmy De Santa's bedroom (`V_Michael_1_Son` from GTA V Enhanced) at locked **120 Hz** on Quest 3, with your live Xbox display mounted cleanly inside Jimmy's TV bezel.
-- **On-Quest Adreno 740 Upscaling, Optical-Flow Frame Generation & ZipDepth 3D** — Multi-phase OpenGL ES 3.0/3.1 post-processing pipeline featuring **Qualcomm SGSR1** 12-tap `fastLanczos2` super-resolution, dither-aware **RCAS**, YCoCg variance-clamped temporal foliage accumulation (**SGSR2-lite TAA**), **GLES 3.1 shared-memory compute optical flow** (`640×360`) for **FG60 / FG90 / FG120** frame generation, and an optional GTA-enhanced **ZipDepth 3D Stereo** mode (`Off / GTA Auto / GTA Driving / GTA On-Foot / Standard`).
+- **On-Quest Adreno 740 Upscaling, Optical-Flow Frame Generation & ZipDepth 3D** — Multi-phase OpenGL ES 3.0/3.1 post-processing pipeline featuring **Qualcomm SGSR1** 12-tap `fastLanczos2` super-resolution, dither-aware **RCAS**, YCoCg variance-clamped temporal foliage accumulation (**SGSR2-lite TAA**), **GLES 3.1 shared-memory compute optical flow** (`640×360`) for **FG60 / FG90 / FG120** frame generation, and an optional **ZipDepth 3D Stereo** mode (`Off / GTA / Standard`).
 - **Flexible Low-Latency Streaming Modes**:
   1. **Capture Mode (LAN or Direct USB-C UVC)** — HDMI capture card via dedicated Linux VA-API box (`linux-capture/`), Windows NVENC PC (`--capture`), or plugged straight into the Quest 3 USB-C port. Leaves your Xbox controller paired natively to the console.
   2. **Direct Mode (Quest ↔ Xbox WebRTC)** — No PC required; the headset signs in to your Xbox account and streams directly over LAN WebRTC ([DIRECT_MODE.md](DIRECT_MODE.md)).
@@ -64,10 +64,10 @@ Built in OpenGL ES 3.0 / 3.1 directly on the Quest 3's Snapdragon XR2 Gen 2 (Adr
 
 - **Monoscopic-Once, Stereo-Last**: All existing upscaling, foliage TAA, optical flow, and `FG60/FG90/FG120` synthesis run **once** monoscopically into `fboEnhanced`, then an asynchronous **ZipDepth** (`fabiotosi92/ZipDepth` `zipdepth_base_npu`, `320×192` ONNX Runtime XNNPACK via 2-slot non-blocking PBOs) predicts inverse depth for a 9-step ray-marched stereo DIBR pass (`FRAG_STEREO_DIBR`, with sub-frame motion advection during `FG60/90/120` frames).
 - **GTA-Specific Depth Enhancements (`GtaDepthEnhancer.java` + `FRAG_DEPTH_FUSE`)**:
-  - **GTA Auto / Driving / On-Foot Priors**: Uses optical-flow ego-stationarity and lateral asymmetry to classify driving vs. third-person on-foot gameplay, reinforcing the car hood/roof or off-center character silhouette while suppressing priors automatically during cutscenes or rapid pans.
+  - **Automatic GTA Gameplay Adaptation**: `GTA` mode automatically distinguishes driving vs. third-person on-foot gameplay from optical-flow ego-stationarity and lateral flank speed (with no manual mode switching), reinforcing the car hood/roof or off-center character silhouette while relaxing priors during cutscenes, menus, or camera pans.
   - **Forward-Motion Parallax & Steering**: Estimates the camera Focus-of-Expansion (`FOE`) from optical flow to boost radial roadside speed parallax and shift steering hood bias cleanly into depth.
   - **HUD Screen-Plane Lock & Anti-Pumping**: Excludes the GTA minimap, top-right HUD, reticle, and static subtitles from percentile normalization (and pins them to zero parallax so HUD text stays razor-sharp), anchors sky depth with an asymmetric EMA, and blends a below-horizon ground perspective floor.
-- **Zero-Copy OpenXR Stereo Layer**: Renders side-by-side (`3840×1080`, `1920×1080` per eye) into a `StereoMode.LeftRight` `PanelSceneObject` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** + **3D Depth Strength** (`10%–100%`).
+- **Zero-Copy OpenXR Stereo Layer**: Renders side-by-side (`3840×1080`, `1920×1080` per eye) into a `StereoMode.LeftRight` `PanelSceneObject` (`mips = 1`, `LayerFilters.HIGHEST_QUALITY`) across flat, curved, and Jimmy's Room TV displays. Toggle via the HUD `3D: ...` quick button or **Display → 3D** (`Off / GTA / Standard`) + **3D Depth Strength** (`10%–100%`).
 
 ### Windows PC D3D12 Pipeline (`src/`)
 

@@ -187,8 +187,8 @@ final class GtaDepthEnhancer {
     }
 
     /**
-     * Analyzes camera affine motion and {@code 32x18} flow telemetry to compute GTA driving/on-foot
-     * weights, dynamic Focus of Expansion, hood steering shift, and stereoscopic disparity budget.
+     * Analyzes camera affine motion and {@code 32x18} flow telemetry to automatically compute GTA
+     * driving/on-foot weights, dynamic Focus of Expansion, hood steering shift, and disparity budget.
      */
     FrameParams analyzeGtaFrame(
             int zipDepthMode,
@@ -216,29 +216,15 @@ final class GtaDepthEnhancer {
         p.steerShiftX = clamp(-tx * 0.8f, -0.06f, 0.06f);
 
         if (zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_OFF
-                || zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_PURE) {
+                || zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_STANDARD) {
             p.carWeight = 0.0f;
             p.playerWeight = 0.0f;
             p.fwdMotionWeight = 0.0f;
             p.groundWeight = 0.0f;
             return p;
         }
-        if (zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_GTA_DRIVING) {
-            p.carWeight = 1.0f;
-            p.playerWeight = 0.0f;
-            p.fwdMotionWeight = 1.0f;
-            p.groundWeight = 1.0f;
-            return p;
-        }
-        if (zipDepthMode == SpatialDisplayBridge.ZIP_DEPTH_GTA_ON_FOOT) {
-            p.carWeight = 0.0f;
-            p.playerWeight = 1.0f;
-            p.fwdMotionWeight = 0.75f;
-            p.groundWeight = 0.65f;
-            return p;
-        }
 
-        // ZIP_DEPTH_GTA_AUTO: classify driving vs on-foot smoothly with hysteresis.
+        // ZIP_DEPTH_GTA: classify driving vs on-foot vs cutscenes/pans smoothly with hysteresis.
         float targetCar = autoCarEma;
         float targetPlayer = autoPlayerEma;
 
@@ -313,8 +299,9 @@ final class GtaDepthEnhancer {
                 targetCar = 0.85f;
                 targetPlayer = 0.15f;
             } else {
-                targetCar = 0.45f;
-                targetPlayer = 0.55f;
+                // Cutscenes, menus, or camera pans: relax ego priors to avoid artificial foreground bumps.
+                targetCar = 0.20f;
+                targetPlayer = 0.20f;
             }
         }
 

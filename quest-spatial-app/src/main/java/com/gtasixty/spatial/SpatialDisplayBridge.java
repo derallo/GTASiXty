@@ -54,11 +54,9 @@ public final class SpatialDisplayBridge {
     static final int DEFAULT_CURVE_PCT = 0;
 
     static final int ZIP_DEPTH_OFF = 0;
-    static final int ZIP_DEPTH_GTA_AUTO = 1;
-    static final int ZIP_DEPTH_GTA_DRIVING = 2;
-    static final int ZIP_DEPTH_GTA_ON_FOOT = 3;
-    static final int ZIP_DEPTH_PURE = 4;
-    static final int ZIP_DEPTH_MODE_COUNT = 5;
+    static final int ZIP_DEPTH_GTA = 1;
+    static final int ZIP_DEPTH_STANDARD = 2;
+    static final int ZIP_DEPTH_MODE_COUNT = 3;
 
     static final int MIN_DEPTH_STRENGTH_PCT = 10;
     static final int MAX_DEPTH_STRENGTH_PCT = 100;
@@ -216,13 +214,9 @@ public final class SpatialDisplayBridge {
 
     static String zipDepthModeLabel(int mode) {
         switch (mode) {
-            case ZIP_DEPTH_GTA_AUTO:
-                return "GTA Auto";
-            case ZIP_DEPTH_GTA_DRIVING:
-                return "GTA Driving";
-            case ZIP_DEPTH_GTA_ON_FOOT:
-                return "GTA On-Foot";
-            case ZIP_DEPTH_PURE:
+            case ZIP_DEPTH_GTA:
+                return "GTA";
+            case ZIP_DEPTH_STANDARD:
                 return "Standard";
             default:
                 return "Off";
@@ -231,14 +225,10 @@ public final class SpatialDisplayBridge {
 
     static String zipDepthShortLabel(int mode) {
         switch (mode) {
-            case ZIP_DEPTH_GTA_AUTO:
-                return "GTA Auto";
-            case ZIP_DEPTH_GTA_DRIVING:
-                return "Driving";
-            case ZIP_DEPTH_GTA_ON_FOOT:
-                return "On-Foot";
-            case ZIP_DEPTH_PURE:
-                return "Pure";
+            case ZIP_DEPTH_GTA:
+                return "GTA";
+            case ZIP_DEPTH_STANDARD:
+                return "Std";
             default:
                 return "Off";
         }

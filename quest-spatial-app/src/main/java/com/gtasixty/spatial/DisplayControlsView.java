@@ -200,7 +200,7 @@ final class DisplayControlsView extends FrameLayout implements SpatialDisplayBri
             applyChange(s -> s.zipDepthMode = (s.zipDepthMode + 1) % SpatialDisplayBridge.ZIP_DEPTH_MODE_COUNT);
         });
         hoverHints.attach(zipDepthBtn,
-                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA Auto / GTA Driving / GTA On-Foot / Standard) with ego-car, ego-player, and forward-motion parallax enhancement.");
+                "ZipDepth 3D: Cycle real-time stereoscopic 3D (Off / GTA / Standard). GTA mode automatically adapts to driving, on-foot, forward-motion parallax, and HUD.");
         envRow.addView(zipDepthBtn);
 
         autoHideCheck = new CheckBox(getContext());

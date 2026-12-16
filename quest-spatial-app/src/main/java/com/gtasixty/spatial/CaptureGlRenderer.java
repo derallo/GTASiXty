@@ -3346,6 +3346,7 @@ final class CaptureGlRenderer {
             + "    float subMask = smoothstep(0.18, 0.45, edge) * smoothstep(0.55, 0.85, bright);\n"
             + "    hMask = max(hMask, subMask);\n"
             + "  }\n"
+            + "  hMask *= clamp(uGtaWeights.x + uGtaWeights.y + uGtaWeights.z + uGtaWeights.w, 0.0, 1.0);\n"
             + "  if (uHasHistory > 0.5) {\n"
             + "    vec2 prevUv = vUv + flow;\n"
             + "    if (all(greaterThanEqual(prevUv, vec2(0.002))) && all(lessThanEqual(prevUv, vec2(0.998)))) {\n"
